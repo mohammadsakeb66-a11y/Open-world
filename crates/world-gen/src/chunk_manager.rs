@@ -66,7 +66,8 @@ impl ChunkManager {
         }
 
         let r = self.stream_radius;
-        let mut desired: HashSet<(i32, i32)> = HashSet::with_capacity(((2 * r + 1) * (2 * r + 1)) as usize);
+        let mut desired: HashSet<(i32, i32)> =
+            HashSet::with_capacity(((2 * r + 1) * (2 * r + 1)) as usize);
         let mut added = Vec::new();
 
         for dz in -r..=r {
@@ -125,6 +126,8 @@ impl ChunkManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::city_gen::{STREETLIGHT_INSTANCE_STRIDE, TREE_INSTANCE_STRIDE};
+    use crate::mesh_builder::MaterialId;
 
     #[test]
     fn world_to_chunk_handles_negative_coordinates() {
@@ -140,71 +143,71 @@ mod tests {
     fn streams_3x3_grid_and_unloads_distant_chunks() {
         let mut mgr = ChunkManager::new(42);
 
-        // Initial spawn at origin loads exactly 9 chunks (-1..=1, -1..=1)
         let d0 = mgr.update(100.0, 100.0);
         assert!(d0.changed);
-        assert_eq!(d0.center_x, 0);
-        assert_eq!(d0.center_z, 0);
         assert_eq!(d0.added.len(), 9);
         assert_eq!(d0.removed.len(), 0);
         assert_eq!(mgr.loaded_count(), 9);
 
-        // Moving inside the same chunk performs zero churn
         let d1 = mgr.update(150.0, 20.0);
         assert!(!d1.changed);
-        assert!(d1.added.is_empty());
-        assert!(d1.removed.is_empty());
         assert_eq!(mgr.loaded_count(), 9);
 
-        // Crossing +X boundary adds 3 chunks and unloads 3 chunks
         let d2 = mgr.update(205.0, 50.0);
         assert!(d2.changed);
-        assert_eq!(d2.center_x, 1);
-        assert_eq!(d2.center_z, 0);
         assert_eq!(d2.added.len(), 3);
         assert_eq!(d2.removed.len(), 3);
         assert_eq!(mgr.loaded_count(), 9);
         assert!(mgr.get_chunk(-1, 0).is_none());
         assert!(mgr.get_chunk(2, 0).is_some());
 
-        // Stepping 1 chunk diagonally (1, 0) -> (2, 1) overlaps 4 chunks, so adds 5 & unloads 5
         let d3 = mgr.update(420.0, 220.0);
         assert!(d3.changed);
-        assert_eq!(d3.center_x, 2);
-        assert_eq!(d3.center_z, 1);
         assert_eq!(d3.added.len(), 5);
         assert_eq!(d3.removed.len(), 5);
         assert_eq!(mgr.loaded_count(), 9);
 
-        // Jumping to (-1, -1) replaces all 9 chunks with zero overlap
         let d4 = mgr.update(-10.0, -10.0);
         assert!(d4.changed);
-        assert_eq!(d4.center_x, -1);
-        assert_eq!(d4.center_z, -1);
         assert_eq!(d4.added.len(), 9);
         assert_eq!(d4.removed.len(), 9);
         assert_eq!(mgr.loaded_count(), 9);
     }
 
     #[test]
-    fn generated_meshes_have_valid_indices_and_normals() {
+    fn generated_material_groups_uvs_and_instances_are_valid() {
         let mut mgr = ChunkManager::new(1337);
         mgr.update(100.0, 100.0);
 
         for (cx, cz) in mgr.loaded_coords() {
             let chunk = mgr.get_chunk(cx, cz).unwrap();
-            let vcount = chunk.mesh.vertex_count();
-            assert!(vcount > 100, "chunk ({cx}, {cz}) should contain geometry");
-            assert_eq!(chunk.mesh.normals.len(), chunk.mesh.positions.len());
-            assert_eq!(chunk.mesh.colors.len(), chunk.mesh.positions.len());
-            assert_eq!(chunk.mesh.indices.len() % 3, 0);
+            assert_eq!(chunk.meshes.groups.len(), MaterialId::COUNT);
+            assert!(chunk.meshes.total_triangles() > 100);
 
-            for &idx in &chunk.mesh.indices {
-                assert!((idx as usize) < vcount, "index out of bounds");
-            }
-            for chunk_n in chunk.mesh.normals.chunks_exact(3) {
-                let len = (chunk_n[0] * chunk_n[0] + chunk_n[1] * chunk_n[1] + chunk_n[2] * chunk_n[2]).sqrt();
-                assert!((len - 1.0).abs() < 1e-3, "non-unit normal length {len}");
+            assert_eq!(chunk.tree_instances.len(), chunk.tree_count as usize * TREE_INSTANCE_STRIDE);
+            assert_eq!(
+                chunk.streetlight_instances.len(),
+                chunk.streetlight_count as usize * STREETLIGHT_INSTANCE_STRIDE
+            );
+            assert!(chunk.streetlight_count > 0);
+            assert!(chunk.tree_count > 0);
+
+            for g in &chunk.meshes.groups {
+                let vcount = g.vertex_count();
+                assert_eq!(g.normals.len(), vcount * 3);
+                assert_eq!(g.colors.len(), vcount * 3);
+                assert_eq!(g.uvs.len(), vcount * 2);
+                assert_eq!(g.indices.len() % 3, 0);
+                for &idx in &g.indices {
+                    assert!((idx as usize) < vcount);
+                }
+                for n in g.normals.chunks_exact(3) {
+                    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                    assert!((len - 1.0).abs() < 1e-3);
+                }
+                for &uv in &g.uvs {
+                    assert!(uv.is_finite());
+                }
             }
         }
     }

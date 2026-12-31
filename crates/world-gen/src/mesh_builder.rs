@@ -1,3 +1,22 @@
+/// Material slot IDs corresponding to PBR materials in Three.js.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaterialId {
+    Asphalt = 0,
+    RoadMarkings = 1,
+    Sidewalk = 2,
+    Grass = 3,
+    FacadeStucco = 4,
+    FacadeBrick = 5,
+    Roof = 6,
+    GlassWindow = 7,
+    Water = 8,
+}
+
+impl MaterialId {
+    pub const COUNT: usize = 9;
+}
+
 /// Convert a single sRGB channel [0, 1] into linear color space for Three.js PBR rendering.
 #[inline]
 fn srgb_channel_to_linear(c: f32) -> f32 {
@@ -21,7 +40,7 @@ pub fn hex_rgb(hex: u32) -> [f32; 3] {
     ]
 }
 
-/// Slightly scale a linear RGB color to create subtle architectural face variation / shading.
+/// Slightly scale a linear RGB color to create subtle architectural variation.
 #[inline]
 pub fn shade_rgb(c: [f32; 3], factor: f32) -> [f32; 3] {
     [
@@ -61,20 +80,22 @@ fn normalize(v: [f32; 3]) -> [f32; 3] {
     }
 }
 
-/// Flat-shaded indexed vertex mesh builder outputting buffers directly consumable by Three.js.
+/// Indexed mesh buffer for a single PBR material slot, including meter-scaled UVs and vertex colors.
 #[derive(Clone, Debug, Default)]
-pub struct MeshBuilder {
+pub struct MaterialMesh {
     pub positions: Vec<f32>,
     pub normals: Vec<f32>,
+    pub uvs: Vec<f32>,
     pub colors: Vec<f32>,
     pub indices: Vec<u32>,
 }
 
-impl MeshBuilder {
+impl MaterialMesh {
     pub fn with_capacity(vertices: usize, indices: usize) -> Self {
         Self {
             positions: Vec::with_capacity(vertices * 3),
             normals: Vec::with_capacity(vertices * 3),
+            uvs: Vec::with_capacity(vertices * 2),
             colors: Vec::with_capacity(vertices * 3),
             indices: Vec::with_capacity(indices),
         }
@@ -91,85 +112,190 @@ impl MeshBuilder {
     }
 
     #[inline]
-    fn push_vertex(&mut self, p: [f32; 3], n: [f32; 3], c: [f32; 3]) -> u32 {
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
+    #[inline]
+    fn push_vertex(&mut self, p: [f32; 3], n: [f32; 3], uv: [f32; 2], c: [f32; 3]) -> u32 {
         let idx = (self.positions.len() / 3) as u32;
         self.positions.extend_from_slice(&p);
         self.normals.extend_from_slice(&n);
+        self.uvs.extend_from_slice(&uv);
         self.colors.extend_from_slice(&c);
         idx
     }
 
-    /// Add a single triangle with automatic CCW winding oriented toward `normal_hint`.
+    /// Add a triangle with automatic CCW winding oriented toward `normal_hint`.
     pub fn add_tri_oriented(
         &mut self,
         a: [f32; 3],
         b: [f32; 3],
         c: [f32; 3],
+        uva: [f32; 2],
+        uvb: [f32; 2],
+        uvc: [f32; 2],
         normal_hint: [f32; 3],
         color: [f32; 3],
     ) {
         let raw_n = cross(sub(b, a), sub(c, a));
-        let (p1, p2, n) = if dot(raw_n, normal_hint) >= 0.0 {
-            (b, c, normalize(raw_n))
+        let (p1, p2, uv1, uv2, n) = if dot(raw_n, normal_hint) >= 0.0 {
+            (b, c, uvb, uvc, normalize(raw_n))
         } else {
-            (c, b, normalize([-raw_n[0], -raw_n[1], -raw_n[2]]))
+            (c, b, uvc, uvb, normalize([-raw_n[0], -raw_n[1], -raw_n[2]]))
         };
-        let i0 = self.push_vertex(a, n, color);
-        let i1 = self.push_vertex(p1, n, color);
-        let i2 = self.push_vertex(p2, n, color);
+        let i0 = self.push_vertex(a, n, uva, color);
+        let i1 = self.push_vertex(p1, n, uv1, color);
+        let i2 = self.push_vertex(p2, n, uv2, color);
         self.indices.extend_from_slice(&[i0, i1, i2]);
     }
 
-    /// Add a flat quad oriented toward `normal_hint` (vertices ordered sequentially around perimeter).
+    /// Add a quad oriented toward `normal_hint` with explicit UVs.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_quad_oriented(
         &mut self,
         a: [f32; 3],
         b: [f32; 3],
         c: [f32; 3],
         d: [f32; 3],
+        uva: [f32; 2],
+        uvb: [f32; 2],
+        uvc: [f32; 2],
+        uvd: [f32; 2],
         normal_hint: [f32; 3],
         color: [f32; 3],
     ) {
         let raw_n = cross(sub(b, a), sub(c, a));
-        let (v0, v1, v2, v3, n) = if dot(raw_n, normal_hint) >= 0.0 {
-            (a, b, c, d, normalize(raw_n))
+        let (v1, v2, v3, uv1, uv2, uv3, n) = if dot(raw_n, normal_hint) >= 0.0 {
+            (b, c, d, uvb, uvc, uvd, normalize(raw_n))
         } else {
-            (a, d, c, b, normalize([-raw_n[0], -raw_n[1], -raw_n[2]]))
+            (d, c, b, uvd, uvc, uvb, normalize([-raw_n[0], -raw_n[1], -raw_n[2]]))
         };
-        let i0 = self.push_vertex(v0, n, color);
-        let i1 = self.push_vertex(v1, n, color);
-        let i2 = self.push_vertex(v2, n, color);
-        let i3 = self.push_vertex(v3, n, color);
+        let i0 = self.push_vertex(a, n, uva, color);
+        let i1 = self.push_vertex(v1, n, uv1, color);
+        let i2 = self.push_vertex(v2, n, uv2, color);
+        let i3 = self.push_vertex(v3, n, uv3, color);
         self.indices.extend_from_slice(&[i0, i1, i2, i0, i2, i3]);
     }
+}
 
-    /// Horizontal upward-facing rectangle covering [x0, x1] x [z0, z1] at height `y`.
+/// Multi-material chunk mesh builder distributing geometry across PBR material slots.
+#[derive(Clone, Debug)]
+pub struct ChunkMeshSet {
+    pub groups: Vec<MaterialMesh>,
+}
+
+impl Default for ChunkMeshSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChunkMeshSet {
+    pub fn new() -> Self {
+        let mut groups = Vec::with_capacity(MaterialId::COUNT);
+        for id in 0..MaterialId::COUNT {
+            let (v, i) = match id {
+                0 => (200, 300),   // Asphalt
+                1 => (400, 600),   // RoadMarkings
+                2 => (500, 750),   // Sidewalk / Concrete
+                3 => (160, 240),   // Grass
+                4 => (800, 1200),  // FacadeStucco
+                5 => (800, 1200),  // FacadeBrick
+                6 => (600, 900),   // Roof
+                7 => (1200, 1800), // GlassWindow
+                8 => (80, 120),    // Water
+                _ => (64, 96),
+            };
+            groups.push(MaterialMesh::with_capacity(v, i));
+        }
+        Self { groups }
+    }
+
     #[inline]
-    pub fn add_rect_xz(&mut self, x0: f32, z0: f32, x1: f32, z1: f32, y: f32, color: [f32; 3]) {
+    pub fn group(&self, mat: MaterialId) -> &MaterialMesh {
+        &self.groups[mat as usize]
+    }
+
+    #[inline]
+    pub fn group_mut(&mut self, mat: MaterialId) -> &mut MaterialMesh {
+        &mut self.groups[mat as usize]
+    }
+
+    pub fn total_triangles(&self) -> usize {
+        self.groups.iter().map(|g| g.triangle_count()).sum()
+    }
+
+    /// Horizontal upward-facing rectangle covering `[x0, x1] x [z0, z1]` at height `y`.
+    /// `uv_scale` is meters per 1.0 UV tile repeat.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_rect_xz(
+        &mut self,
+        mat: MaterialId,
+        x0: f32,
+        z0: f32,
+        x1: f32,
+        z1: f32,
+        y: f32,
+        uv_scale: f32,
+        color: [f32; 3],
+    ) {
         if x1 <= x0 || z1 <= z0 {
             return;
         }
-        let a = [x0, y, z0];
-        let b = [x0, y, z1];
-        let c = [x1, y, z1];
-        let d = [x1, y, z0];
+        let inv = 1.0 / uv_scale.max(0.01);
+        let mesh = self.group_mut(mat);
         let n = [0.0, 1.0, 0.0];
-        let i0 = self.push_vertex(a, n, color);
-        let i1 = self.push_vertex(b, n, color);
-        let i2 = self.push_vertex(c, n, color);
-        let i3 = self.push_vertex(d, n, color);
-        self.indices.extend_from_slice(&[i0, i1, i2, i0, i2, i3]);
+        let i0 = mesh.push_vertex([x0, y, z0], n, [x0 * inv, z0 * inv], color);
+        let i1 = mesh.push_vertex([x0, y, z1], n, [x0 * inv, z1 * inv], color);
+        let i2 = mesh.push_vertex([x1, y, z1], n, [x1 * inv, z1 * inv], color);
+        let i3 = mesh.push_vertex([x1, y, z0], n, [x1 * inv, z0 * inv], color);
+        mesh.indices.extend_from_slice(&[i0, i1, i2, i0, i2, i3]);
     }
 
-    /// Axis-aligned box spanning [x0, x1] x [y0, y1] x [z0, z1], omitting the hidden bottom face.
+    /// Horizontal rectangle with normalized `[0..u_rep] x [0..v_rep]` UVs (for road markings & crosswalks).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_rect_xz_uv(
+        &mut self,
+        mat: MaterialId,
+        x0: f32,
+        z0: f32,
+        x1: f32,
+        z1: f32,
+        y: f32,
+        u0: f32,
+        v0: f32,
+        u1: f32,
+        v1: f32,
+        color: [f32; 3],
+    ) {
+        if x1 <= x0 || z1 <= z0 {
+            return;
+        }
+        let mesh = self.group_mut(mat);
+        let n = [0.0, 1.0, 0.0];
+        let i0 = mesh.push_vertex([x0, y, z0], n, [u0, v0], color);
+        let i1 = mesh.push_vertex([x0, y, z1], n, [u0, v1], color);
+        let i2 = mesh.push_vertex([x1, y, z1], n, [u1, v1], color);
+        let i3 = mesh.push_vertex([x1, y, z0], n, [u1, v0], color);
+        mesh.indices.extend_from_slice(&[i0, i1, i2, i0, i2, i3]);
+    }
+
+    /// Axis-aligned box with separate side and top materials, meter-scaled triplanar UVs,
+    /// omitting the hidden bottom face.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_box_bounds(
         &mut self,
+        side_mat: MaterialId,
+        top_mat: MaterialId,
         x0: f32,
         y0: f32,
         z0: f32,
         x1: f32,
         y1: f32,
         z1: f32,
+        side_uv_scale: f32,
+        top_uv_scale: f32,
         side_color: [f32; 3],
         top_color: [f32; 3],
     ) {
@@ -177,74 +303,108 @@ impl MeshBuilder {
             return;
         }
         // Top (+Y)
-        self.add_rect_xz(x0, z0, x1, z1, y1, top_color);
+        self.add_rect_xz(top_mat, x0, z0, x1, z1, y1, top_uv_scale, top_color);
+
+        let inv_s = 1.0 / side_uv_scale.max(0.01);
+        let mesh = self.group_mut(side_mat);
+        let w = (x1 - x0) * inv_s;
+        let d = (z1 - z0) * inv_s;
+        let h = (y1 - y0) * inv_s;
 
         // Front (+Z)
-        self.add_quad_oriented(
+        mesh.add_quad_oriented(
             [x0, y1, z1],
             [x0, y0, z1],
             [x1, y0, z1],
             [x1, y1, z1],
+            [0.0, h],
+            [0.0, 0.0],
+            [w, 0.0],
+            [w, h],
             [0.0, 0.0, 1.0],
-            shade_rgb(side_color, 1.0),
+            side_color,
         );
         // Back (-Z)
-        self.add_quad_oriented(
+        mesh.add_quad_oriented(
             [x1, y1, z0],
             [x1, y0, z0],
             [x0, y0, z0],
             [x0, y1, z0],
+            [0.0, h],
+            [0.0, 0.0],
+            [w, 0.0],
+            [w, h],
             [0.0, 0.0, -1.0],
-            shade_rgb(side_color, 0.90),
+            side_color,
         );
         // Right (+X)
-        self.add_quad_oriented(
+        mesh.add_quad_oriented(
             [x1, y1, z1],
             [x1, y0, z1],
             [x1, y0, z0],
             [x1, y1, z0],
+            [0.0, h],
+            [0.0, 0.0],
+            [d, 0.0],
+            [d, h],
             [1.0, 0.0, 0.0],
-            shade_rgb(side_color, 0.96),
+            side_color,
         );
         // Left (-X)
-        self.add_quad_oriented(
+        mesh.add_quad_oriented(
             [x0, y1, z0],
             [x0, y0, z0],
             [x0, y0, z1],
             [x0, y1, z1],
+            [0.0, h],
+            [0.0, 0.0],
+            [d, 0.0],
+            [d, h],
             [-1.0, 0.0, 0.0],
-            shade_rgb(side_color, 0.87),
+            side_color,
         );
     }
 
     /// Center-aligned box with base at `base_y`.
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     pub fn add_box_centered(
         &mut self,
+        side_mat: MaterialId,
+        top_mat: MaterialId,
         cx: f32,
         base_y: f32,
         cz: f32,
         w: f32,
         h: f32,
         d: f32,
+        side_uv_scale: f32,
+        top_uv_scale: f32,
         side_color: [f32; 3],
         top_color: [f32; 3],
     ) {
         self.add_box_bounds(
+            side_mat,
+            top_mat,
             cx - w * 0.5,
             base_y,
             cz - d * 0.5,
             cx + w * 0.5,
             base_y + h,
             cz + d * 0.5,
+            side_uv_scale,
+            top_uv_scale,
             side_color,
             top_color,
         );
     }
 
-    /// Low-poly gabled (pitched) roof aligned along either the X or Z ridge axis.
+    /// Gabled (pitched) roof with meter-scaled slope UVs and matching gable walls.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_gable_roof(
         &mut self,
+        roof_mat: MaterialId,
+        gable_mat: MaterialId,
         x0: f32,
         z0: f32,
         x1: f32,
@@ -256,84 +416,125 @@ impl MeshBuilder {
         gable_color: [f32; 3],
     ) {
         let top_y = base_y + ridge_h;
+        let inv_r = 1.0 / 6.0;
+        let inv_g = 1.0 / 7.5;
+
         if along_x {
             let mz = (z0 + z1) * 0.5;
-            // North slope (-Z)
-            self.add_quad_oriented(
+            let len_x = (x1 - x0) * inv_r;
+            let slope = (((z1 - z0) * 0.5).hypot(ridge_h)) * inv_r;
+
+            let rmesh = self.group_mut(roof_mat);
+            rmesh.add_quad_oriented(
                 [x0, base_y, z0],
                 [x1, base_y, z0],
                 [x1, top_y, mz],
                 [x0, top_y, mz],
+                [0.0, 0.0],
+                [len_x, 0.0],
+                [len_x, slope],
+                [0.0, slope],
                 [0.0, 1.0, -1.0],
-                shade_rgb(roof_color, 0.94),
+                roof_color,
             );
-            // South slope (+Z)
-            self.add_quad_oriented(
+            rmesh.add_quad_oriented(
                 [x1, base_y, z1],
                 [x0, base_y, z1],
                 [x0, top_y, mz],
                 [x1, top_y, mz],
+                [0.0, 0.0],
+                [len_x, 0.0],
+                [len_x, slope],
+                [0.0, slope],
                 [0.0, 1.0, 1.0],
-                shade_rgb(roof_color, 1.04),
+                roof_color,
             );
-            // West gable (-X)
-            self.add_tri_oriented(
+
+            let gw = (z1 - z0) * inv_g;
+            let gh = ridge_h * inv_g;
+            let gmesh = self.group_mut(gable_mat);
+            gmesh.add_tri_oriented(
                 [x0, base_y, z0],
                 [x0, top_y, mz],
                 [x0, base_y, z1],
+                [0.0, 0.0],
+                [gw * 0.5, gh],
+                [gw, 0.0],
                 [-1.0, 0.0, 0.0],
-                shade_rgb(gable_color, 0.88),
+                gable_color,
             );
-            // East gable (+X)
-            self.add_tri_oriented(
+            gmesh.add_tri_oriented(
                 [x1, base_y, z1],
                 [x1, top_y, mz],
                 [x1, base_y, z0],
+                [0.0, 0.0],
+                [gw * 0.5, gh],
+                [gw, 0.0],
                 [1.0, 0.0, 0.0],
-                shade_rgb(gable_color, 0.96),
+                gable_color,
             );
         } else {
             let mx = (x0 + x1) * 0.5;
-            // West slope (-X)
-            self.add_quad_oriented(
+            let len_z = (z1 - z0) * inv_r;
+            let slope = (((x1 - x0) * 0.5).hypot(ridge_h)) * inv_r;
+
+            let rmesh = self.group_mut(roof_mat);
+            rmesh.add_quad_oriented(
                 [x0, base_y, z1],
                 [x0, base_y, z0],
                 [mx, top_y, z0],
                 [mx, top_y, z1],
+                [0.0, 0.0],
+                [len_z, 0.0],
+                [len_z, slope],
+                [0.0, slope],
                 [-1.0, 1.0, 0.0],
-                shade_rgb(roof_color, 0.92),
+                roof_color,
             );
-            // East slope (+X)
-            self.add_quad_oriented(
+            rmesh.add_quad_oriented(
                 [x1, base_y, z0],
                 [x1, base_y, z1],
                 [mx, top_y, z1],
                 [mx, top_y, z0],
+                [0.0, 0.0],
+                [len_z, 0.0],
+                [len_z, slope],
+                [0.0, slope],
                 [1.0, 1.0, 0.0],
-                shade_rgb(roof_color, 1.04),
+                roof_color,
             );
-            // North gable (-Z)
-            self.add_tri_oriented(
+
+            let gw = (x1 - x0) * inv_g;
+            let gh = ridge_h * inv_g;
+            let gmesh = self.group_mut(gable_mat);
+            gmesh.add_tri_oriented(
                 [x1, base_y, z0],
                 [mx, top_y, z0],
                 [x0, base_y, z0],
+                [0.0, 0.0],
+                [gw * 0.5, gh],
+                [gw, 0.0],
                 [0.0, 0.0, -1.0],
-                shade_rgb(gable_color, 0.90),
+                gable_color,
             );
-            // South gable (+Z)
-            self.add_tri_oriented(
+            gmesh.add_tri_oriented(
                 [x0, base_y, z1],
                 [mx, top_y, z1],
                 [x1, base_y, z1],
+                [0.0, 0.0],
+                [gw * 0.5, gh],
+                [gw, 0.0],
                 [0.0, 0.0, 1.0],
-                shade_rgb(gable_color, 1.0),
+                gable_color,
             );
         }
     }
 
-    /// Low-poly four-sided hipped pyramid roof (great for clock towers & campus pavilions).
+    /// Four-sided hipped pyramid roof (clock towers & campus pavilions).
+    #[allow(clippy::too_many_arguments)]
     pub fn add_pyramid_roof(
         &mut self,
+        mat: MaterialId,
         x0: f32,
         z0: f32,
         x1: f32,
@@ -343,39 +544,57 @@ impl MeshBuilder {
         color: [f32; 3],
     ) {
         let apex = [(x0 + x1) * 0.5, base_y + height, (z0 + z1) * 0.5];
-        self.add_tri_oriented(
+        let u_w = (x1 - x0) / 5.0;
+        let v_h = (((x1 - x0) * 0.5).hypot(height)) / 5.0;
+        let mesh = self.group_mut(mat);
+        mesh.add_tri_oriented(
             [x0, base_y, z1],
             [x1, base_y, z1],
             apex,
+            [0.0, 0.0],
+            [u_w, 0.0],
+            [u_w * 0.5, v_h],
             [0.0, 1.0, 1.0],
-            shade_rgb(color, 1.04),
+            color,
         );
-        self.add_tri_oriented(
+        mesh.add_tri_oriented(
             [x1, base_y, z1],
             [x1, base_y, z0],
             apex,
+            [0.0, 0.0],
+            [u_w, 0.0],
+            [u_w * 0.5, v_h],
             [1.0, 1.0, 0.0],
-            shade_rgb(color, 0.98),
+            color,
         );
-        self.add_tri_oriented(
+        mesh.add_tri_oriented(
             [x1, base_y, z0],
             [x0, base_y, z0],
             apex,
+            [0.0, 0.0],
+            [u_w, 0.0],
+            [u_w * 0.5, v_h],
             [0.0, 1.0, -1.0],
-            shade_rgb(color, 0.91),
+            color,
         );
-        self.add_tri_oriented(
+        mesh.add_tri_oriented(
             [x0, base_y, z0],
             [x0, base_y, z1],
             apex,
+            [0.0, 0.0],
+            [u_w, 0.0],
+            [u_w * 0.5, v_h],
             [-1.0, 1.0, 0.0],
-            shade_rgb(color, 0.87),
+            color,
         );
     }
 
-    /// Vertical prism with `sides` faces (used for trunks, fountain basins, monuments).
+    /// Vertical prism with separate side and cap materials (fountain basins, plazas, monuments).
+    #[allow(clippy::too_many_arguments)]
     pub fn add_prism(
         &mut self,
+        side_mat: MaterialId,
+        cap_mat: MaterialId,
         cx: f32,
         base_y: f32,
         cz: f32,
@@ -383,12 +602,17 @@ impl MeshBuilder {
         radius_top: f32,
         height: f32,
         sides: usize,
+        uv_scale: f32,
         side_color: [f32; 3],
         cap_color: [f32; 3],
     ) {
         let sides = sides.max(3);
         let top_y = base_y + height;
         let step = std::f32::consts::TAU / sides as f32;
+        let inv = 1.0 / uv_scale.max(0.01);
+        let seg_u = (std::f32::consts::TAU * radius_bottom.max(0.5) / sides as f32) * inv;
+        let v_h = height * inv;
+
         for i in 0..sides {
             let a0 = i as f32 * step;
             let a1 = (i + 1) as f32 * step;
@@ -400,13 +624,28 @@ impl MeshBuilder {
             let t1 = [cx + c1 * radius_top, top_y, cz + s1 * radius_top];
             let mid_ang = (a0 + a1) * 0.5;
             let (ms, mc) = mid_ang.sin_cos();
-            let shade = 0.90 + 0.14 * (mc * 0.6 + ms * 0.4 + 1.0) * 0.5;
-            self.add_quad_oriented(b0, b1, t1, t0, [mc, 0.2, ms], shade_rgb(side_color, shade));
+
+            self.group_mut(side_mat).add_quad_oriented(
+                b0,
+                b1,
+                t1,
+                t0,
+                [i as f32 * seg_u, 0.0],
+                [(i + 1) as f32 * seg_u, 0.0],
+                [(i + 1) as f32 * seg_u, v_h],
+                [i as f32 * seg_u, v_h],
+                [mc, 0.2, ms],
+                side_color,
+            );
+
             if radius_top > 0.01 {
-                self.add_tri_oriented(
+                self.group_mut(cap_mat).add_tri_oriented(
                     [cx, top_y, cz],
                     t1,
                     t0,
+                    [cx * inv, cz * inv],
+                    [t1[0] * inv, t1[2] * inv],
+                    [t0[0] * inv, t0[2] * inv],
                     [0.0, 1.0, 0.0],
                     cap_color,
                 );
@@ -414,46 +653,10 @@ impl MeshBuilder {
         }
     }
 
-    /// Low-poly faceted sphere / crown approximation (stylized foliage canopy).
-    pub fn add_canopy_cluster(
-        &mut self,
-        cx: f32,
-        cy: f32,
-        cz: f32,
-        radius_xz: f32,
-        radius_y: f32,
-        color: [f32; 3],
-    ) {
-        let sides = 6;
-        let step = std::f32::consts::TAU / sides as f32;
-        let top = [cx, cy + radius_y, cz];
-        let bot = [cx, cy - radius_y * 0.72, cz];
-        let upper_y = cy + radius_y * 0.22;
-        let lower_y = cy - radius_y * 0.22;
-
-        for i in 0..sides {
-            let a0 = i as f32 * step;
-            let a1 = (i + 1) as f32 * step;
-            let a0l = a0 + step * 0.5;
-            let a1l = a1 + step * 0.5;
-
-            let u0 = [cx + a0.cos() * radius_xz, upper_y, cz + a0.sin() * radius_xz];
-            let u1 = [cx + a1.cos() * radius_xz, upper_y, cz + a1.sin() * radius_xz];
-            let l0 = [cx + a0l.cos() * radius_xz * 0.92, lower_y, cz + a0l.sin() * radius_xz * 0.92];
-            let l1 = [cx + a1l.cos() * radius_xz * 0.92, lower_y, cz + a1l.sin() * radius_xz * 0.92];
-
-            let mid_ang = (a0 + a1) * 0.5;
-            let shade = 0.90 + 0.16 * (mid_ang.cos() * 0.5 + 0.5);
-
-            self.add_tri_oriented(u0, top, u1, [mid_ang.cos(), 0.9, mid_ang.sin()], shade_rgb(color, shade * 1.06));
-            self.add_tri_oriented(l0, u0, u1, [mid_ang.cos(), 0.1, mid_ang.sin()], shade_rgb(color, shade * 0.94));
-            self.add_tri_oriented(l0, u1, l1, [mid_ang.cos(), -0.1, mid_ang.sin()], shade_rgb(color, shade * 0.88));
-            self.add_tri_oriented(l1, bot, l0, [mid_ang.cos(), -0.8, mid_ang.sin()], shade_rgb(color, shade * 0.78));
-        }
-    }
-
-    /// Add horizontal window band strips around all 4 sides of a building box with tiny outward offset.
-    pub fn add_window_bands(
+    /// Add reflective curtain-wall / window glazing strips around all 4 sides of a building.
+    /// UVs map cleanly to the 4x4 window pane atlas (with `uv_offset` varying lit interior rooms).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_window_facade_bands(
         &mut self,
         x0: f32,
         z0: f32,
@@ -462,55 +665,86 @@ impl MeshBuilder {
         base_y: f32,
         top_y: f32,
         floor_h: f32,
-        glass_color: [f32; 3],
+        uv_offset_u: f32,
+        uv_offset_v: f32,
     ) {
-        let eps = 0.04;
-        let band_h = (floor_h * 0.44).clamp(0.9, 1.8);
-        let mut y = base_y + floor_h * 0.42;
+        let eps = 0.055;
+        let band_h = (floor_h * 0.50).clamp(1.2, 2.0);
+        let inset = 0.95;
+        let white = [1.0, 1.0, 1.0];
+        let tile_w_meters = 10.0; // 4 window panes per tile = 2.5m per pane
+        let mesh = self.group_mut(MaterialId::GlassWindow);
+
+        let mut floor_idx = 0usize;
+        let mut y = base_y + floor_h * 0.36;
         while y + band_h < top_y - 0.55 {
             let yb = y;
             let yt = y + band_h;
-            let inset = 0.9;
+            let v0 = (floor_idx as f32 * 0.25) + uv_offset_v;
+            let v1 = v0 + 0.24;
+
             if x1 - x0 > inset * 2.5 {
+                let span_u = ((x1 - x0) - inset * 2.0) / tile_w_meters;
                 // +Z
-                self.add_quad_oriented(
+                mesh.add_quad_oriented(
                     [x0 + inset, yt, z1 + eps],
                     [x0 + inset, yb, z1 + eps],
                     [x1 - inset, yb, z1 + eps],
                     [x1 - inset, yt, z1 + eps],
+                    [uv_offset_u, v1],
+                    [uv_offset_u, v0],
+                    [uv_offset_u + span_u, v0],
+                    [uv_offset_u + span_u, v1],
                     [0.0, 0.0, 1.0],
-                    glass_color,
+                    white,
                 );
                 // -Z
-                self.add_quad_oriented(
+                let off_b = uv_offset_u + 0.37;
+                mesh.add_quad_oriented(
                     [x1 - inset, yt, z0 - eps],
                     [x1 - inset, yb, z0 - eps],
                     [x0 + inset, yb, z0 - eps],
                     [x0 + inset, yt, z0 - eps],
+                    [off_b, v1],
+                    [off_b, v0],
+                    [off_b + span_u, v0],
+                    [off_b + span_u, v1],
                     [0.0, 0.0, -1.0],
-                    shade_rgb(glass_color, 0.86),
+                    white,
                 );
             }
             if z1 - z0 > inset * 2.5 {
+                let span_u = ((z1 - z0) - inset * 2.0) / tile_w_meters;
                 // +X
-                self.add_quad_oriented(
+                let off_r = uv_offset_u + 0.19;
+                mesh.add_quad_oriented(
                     [x1 + eps, yt, z1 - inset],
                     [x1 + eps, yb, z1 - inset],
                     [x1 + eps, yb, z0 + inset],
                     [x1 + eps, yt, z0 + inset],
+                    [off_r, v1],
+                    [off_r, v0],
+                    [off_r + span_u, v0],
+                    [off_r + span_u, v1],
                     [1.0, 0.0, 0.0],
-                    shade_rgb(glass_color, 0.95),
+                    white,
                 );
                 // -X
-                self.add_quad_oriented(
+                let off_l = uv_offset_u + 0.61;
+                mesh.add_quad_oriented(
                     [x0 - eps, yt, z0 + inset],
                     [x0 - eps, yb, z0 + inset],
                     [x0 - eps, yb, z1 - inset],
                     [x0 - eps, yt, z1 - inset],
+                    [off_l, v1],
+                    [off_l, v0],
+                    [off_l + span_u, v0],
+                    [off_l + span_u, v1],
                     [-1.0, 0.0, 0.0],
-                    shade_rgb(glass_color, 0.82),
+                    white,
                 );
             }
+            floor_idx += 1;
             y += floor_h;
         }
     }

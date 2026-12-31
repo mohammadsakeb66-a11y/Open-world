@@ -1,4 +1,4 @@
-use crate::mesh_builder::{hex_rgb, shade_rgb, MeshBuilder};
+use crate::mesh_builder::{hex_rgb, shade_rgb, ChunkMeshSet, MaterialId};
 use crate::rng::Rng;
 
 /// World chunk dimension in meters (200m x 200m).
@@ -19,9 +19,14 @@ pub const INNER_SIDEWALK: f32 = 3.0;
 
 /// Elevation of roads, markings, and raised footpaths (chosen to prevent any z-fighting).
 const ROAD_Y: f32 = 0.0;
-const MARKING_Y: f32 = 0.025;
+const MARKING_Y: f32 = 0.028;
 const CURB_Y: f32 = 0.18;
 const PLOT_Y: f32 = 0.18;
+
+/// Flat stride for tree instances: `[lx, y, lz, scale, rot_y, tint_seed]`.
+pub const TREE_INSTANCE_STRIDE: usize = 6;
+/// Flat stride for streetlight instances: `[lx, y, lz, dir_x, dir_z]`.
+pub const STREETLIGHT_INSTANCE_STRIDE: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DistrictType {
@@ -47,26 +52,28 @@ pub struct ChunkData {
     pub cx: i32,
     pub cz: i32,
     pub district: DistrictType,
-    pub mesh: MeshBuilder,
+    pub meshes: ChunkMeshSet,
+    /// Flat array `[lx, y, lz, scale, rot_y, tint_seed, ...]` for global `THREE.InstancedMesh` rendering.
+    pub tree_instances: Vec<f32>,
+    /// Flat array `[lx, y, lz, dir_x, dir_z, ...]` for global `THREE.InstancedMesh` rendering.
+    pub streetlight_instances: Vec<f32>,
     pub building_count: u32,
     pub tree_count: u32,
+    pub streetlight_count: u32,
 }
 
 /// Deterministic world-space district selection so neighborhoods cluster naturally across chunk borders.
 fn pick_district(world_seed: u64, cx: i32, cz: i32) -> DistrictType {
-    // Origin chunk is always a signature Campus Quad for a welcoming spawn view
     if cx == 0 && cz == 0 {
         return DistrictType::CampusQuad;
     }
 
-    // Smooth low-frequency macro signal across chunks
     let fx = cx as f32 * 0.48 + (world_seed as f32 * 0.001).sin() * 2.0;
     let fz = cz as f32 * 0.48 + (world_seed as f32 * 0.001).cos() * 2.0;
     let macro_val = (fx.sin() * fz.cos() + (fx * 0.63 + fz * 0.81).sin()) * 0.5;
 
     let mut rng = Rng::from_chunk(world_seed, cx, cz, 0xD157_41C7);
-    let jitter = rng.range_f32(-0.22, 0.22);
-    let v = macro_val + jitter;
+    let v = macro_val + rng.range_f32(-0.22, 0.22);
 
     if v > 0.42 {
         DistrictType::CivicMidrise
@@ -79,21 +86,21 @@ fn pick_district(world_seed: u64, cx: i32, cz: i32) -> DistrictType {
     }
 }
 
-/// Generate a complete, seamless 200m x 200m city/campus chunk in chunk-local coordinates [0, 200].
+/// Generate a seamless 200m x 200m chunk with UV-mapped PBR material groups
+/// plus separate instance arrays for trees and streetlights.
 pub fn generate_chunk(world_seed: u64, cx: i32, cz: i32) -> ChunkData {
     let district = pick_district(world_seed, cx, cz);
-    let mut rng = Rng::from_chunk(world_seed, cx, cz, 0xC4A7_1234);
-    let mut mesh = MeshBuilder::with_capacity(4200, 6300);
+    let mut meshes = ChunkMeshSet::new();
+    let mut tree_instances: Vec<f32> = Vec::with_capacity(64 * TREE_INSTANCE_STRIDE);
+    let mut streetlight_instances: Vec<f32> = Vec::with_capacity(24 * STREETLIGHT_INSTANCE_STRIDE);
 
     let mut building_count = 0u32;
     let mut tree_count = 0u32;
 
-    build_roads_and_intersections(&mut mesh);
-    build_streetlights(&mut mesh);
+    build_roads_and_intersections(&mut meshes);
+    let streetlight_count = collect_streetlights(&mut streetlight_instances);
 
-    // The 4 symmetric blocks inside a 200m x 200m chunk
     let blocks: [(f32, f32, f32, f32, bool, bool); 4] = [
-        // (bx0, bz0, bx1, bz1, outer_west, outer_north)
         (OUTER_HALF_ROAD, OUTER_HALF_ROAD, 100.0 - INNER_HALF_ROAD, 100.0 - INNER_HALF_ROAD, true, true),
         (100.0 + INNER_HALF_ROAD, OUTER_HALF_ROAD, CHUNK_SIZE - OUTER_HALF_ROAD, 100.0 - INNER_HALF_ROAD, false, true),
         (OUTER_HALF_ROAD, 100.0 + INNER_HALF_ROAD, 100.0 - INNER_HALF_ROAD, CHUNK_SIZE - OUTER_HALF_ROAD, true, false),
@@ -113,9 +120,8 @@ pub fn generate_chunk(world_seed: u64, cx: i32, cz: i32) -> ChunkData {
         let pz0 = bz0 + sw_north;
         let pz1 = bz1 - sw_south;
 
-        build_footpath_ring(&mut mesh, bx0, bz0, bx1, bz1, px0, pz0, px1, pz1);
+        build_footpath_ring(&mut meshes, bx0, bz0, bx1, bz1, px0, pz0, px1, pz1);
 
-        // Allow subtle block-level variation within each district
         let block_kind = match district {
             DistrictType::CampusQuad => {
                 if bi == 0 && (cx + cz).rem_euclid(3) == 0 && (cx != 0 || cz != 0) {
@@ -149,7 +155,8 @@ pub fn generate_chunk(world_seed: u64, cx: i32, cz: i32) -> ChunkData {
 
         let (b, t) = match block_kind {
             DistrictType::CampusQuad => build_campus_quad_block(
-                &mut mesh,
+                &mut meshes,
+                &mut tree_instances,
                 &mut block_rng,
                 px0,
                 pz0,
@@ -157,53 +164,98 @@ pub fn generate_chunk(world_seed: u64, cx: i32, cz: i32) -> ChunkData {
                 pz1,
                 cx == 0 && cz == 0 && bi == 0,
             ),
-            DistrictType::CivicMidrise => {
-                build_civic_midrise_block(&mut mesh, &mut block_rng, px0, pz0, px1, pz1)
-            }
-            DistrictType::ResidentialVillage => {
-                build_residential_block(&mut mesh, &mut block_rng, px0, pz0, px1, pz1)
-            }
-            DistrictType::CampusPark => {
-                build_park_block(&mut mesh, &mut block_rng, px0, pz0, px1, pz1)
-            }
+            DistrictType::CivicMidrise => build_civic_midrise_block(
+                &mut meshes,
+                &mut tree_instances,
+                &mut block_rng,
+                px0,
+                pz0,
+                px1,
+                pz1,
+            ),
+            DistrictType::ResidentialVillage => build_residential_block(
+                &mut meshes,
+                &mut tree_instances,
+                &mut block_rng,
+                px0,
+                pz0,
+                px1,
+                pz1,
+            ),
+            DistrictType::CampusPark => build_park_block(
+                &mut meshes,
+                &mut tree_instances,
+                &mut block_rng,
+                px0,
+                pz0,
+                px1,
+                pz1,
+            ),
         };
 
         building_count += b;
         tree_count += t;
 
-        // Add subtle corner planter trees on sidewalk plazas for human scale
-        if block_rng.chance(0.65) {
-            add_tree(
-                &mut mesh,
-                bx0 + sw_west * 0.5,
+        // Corner avenue tree accent on footpath plaza
+        if block_rng.chance(0.68) {
+            push_tree(
+                &mut tree_instances,
+                bx0 + sw_west * 0.52,
                 CURB_Y,
-                bz0 + sw_north * 0.5,
-                block_rng.range_f32(0.75, 0.95),
+                bz0 + sw_north * 0.52,
+                block_rng.range_f32(0.82, 1.05),
                 &mut block_rng,
             );
             tree_count += 1;
         }
     }
 
-    // Small variation check keeps deterministic rng active if extended later
-    let _ = rng.next_u64();
-
     ChunkData {
         cx,
         cz,
         district,
-        mesh,
+        meshes,
+        tree_instances,
+        streetlight_instances,
         building_count,
         tree_count,
+        streetlight_count,
     }
 }
 
-fn build_roads_and_intersections(mesh: &mut MeshBuilder) {
-    let asphalt = hex_rgb(0x3B4048);
-    let asphalt_alt = hex_rgb(0x363B43);
-    let intersection_c = hex_rgb(0x434952);
-    let lane_white = hex_rgb(0xE8EBF0);
-    let center_amber = hex_rgb(0xE4B24A);
+#[inline]
+fn push_tree(instances: &mut Vec<f32>, x: f32, y: f32, z: f32, scale: f32, rng: &mut Rng) {
+    let rot_y = rng.range_f32(0.0, std::f32::consts::TAU);
+    let tint_seed = rng.next_f32();
+    instances.extend_from_slice(&[x, y, z, scale, rot_y, tint_seed]);
+}
+
+fn collect_streetlights(out: &mut Vec<f32>) -> u32 {
+    let positions_along = [28.0, 60.0, 88.0, 112.0, 140.0, 172.0];
+    let outer_edge = OUTER_HALF_ROAD + 0.90;
+    let far_outer = CHUNK_SIZE - OUTER_HALF_ROAD - 0.90;
+    let mut count = 0u32;
+
+    for &p in &positions_along {
+        // West arterial footpath (arm reaches -X over road)
+        out.extend_from_slice(&[outer_edge, CURB_Y, p, -1.0, 0.0]);
+        // East arterial footpath (arm reaches +X over road)
+        out.extend_from_slice(&[far_outer, CURB_Y, p, 1.0, 0.0]);
+        // North arterial footpath (arm reaches -Z over road)
+        out.extend_from_slice(&[p, CURB_Y, outer_edge, 0.0, -1.0]);
+        // South arterial footpath (arm reaches +Z over road)
+        out.extend_from_slice(&[p, CURB_Y, far_outer, 0.0, 1.0]);
+        count += 4;
+    }
+
+    count
+}
+
+fn build_roads_and_intersections(meshes: &mut ChunkMeshSet) {
+    let road_tint = hex_rgb(0xFFFFFF);
+    let intersection_tint = hex_rgb(0xEAECEE);
+    let lane_white = hex_rgb(0xF0F2F5);
+    let center_amber = hex_rgb(0xE8B44A);
 
     let xs = [
         0.0,
@@ -215,7 +267,6 @@ fn build_roads_and_intersections(mesh: &mut MeshBuilder) {
     ];
     let zs = xs;
 
-    // Non-overlapping road tiles across the 5x5 band grid
     for ix in 0..5 {
         for iz in 0..5 {
             let x_is_road = ix == 0 || ix == 2 || ix == 4;
@@ -223,133 +274,92 @@ fn build_roads_and_intersections(mesh: &mut MeshBuilder) {
             if !x_is_road && !z_is_road {
                 continue;
             }
-            let color = if x_is_road && z_is_road {
-                intersection_c
-            } else if (ix + iz) % 2 == 0 {
-                asphalt
+            let tint = if x_is_road && z_is_road {
+                intersection_tint
             } else {
-                asphalt_alt
+                road_tint
             };
-            mesh.add_rect_xz(xs[ix], zs[iz], xs[ix + 1], zs[iz + 1], ROAD_Y, color);
+            // 12m world-space repeat keeps asphalt grain crisp without repetition banding
+            meshes.add_rect_xz(MaterialId::Asphalt, xs[ix], zs[iz], xs[ix + 1], zs[iz + 1], ROAD_Y, 12.0, tint);
         }
     }
 
-    // Seamless double-amber center lines offset slightly inside chunk boundary seams
-    // so adjacent chunks combine to form a crisp double-yellow avenue centerline with zero z-fighting.
     let seg_spans = [
         (OUTER_HALF_ROAD + 4.5, 100.0 - INNER_HALF_ROAD - 4.5),
         (100.0 + INNER_HALF_ROAD + 4.5, CHUNK_SIZE - OUTER_HALF_ROAD - 4.5),
     ];
     let seam_off = 0.28;
-    let stripe_w = 0.20;
-    for &(s0, s1) in &seg_spans {
-        // West half-avenue (x = seam_off)
-        mesh.add_rect_xz(seam_off, s0, seam_off + stripe_w, s1, MARKING_Y, center_amber);
-        // East half-avenue (x = 200 - seam_off - stripe_w)
-        mesh.add_rect_xz(
-            CHUNK_SIZE - seam_off - stripe_w,
-            s0,
-            CHUNK_SIZE - seam_off,
-            s1,
-            MARKING_Y,
-            center_amber,
-        );
-        // North half-avenue (z = seam_off)
-        mesh.add_rect_xz(s0, seam_off, s1, seam_off + stripe_w, MARKING_Y, center_amber);
-        // South half-avenue (z = 200 - seam_off - stripe_w)
-        mesh.add_rect_xz(
-            s0,
-            CHUNK_SIZE - seam_off - stripe_w,
-            s1,
-            CHUNK_SIZE - seam_off,
-            MARKING_Y,
-            center_amber,
-        );
+    let stripe_w = 0.22;
 
-        // Dashed white centerlines on the internal 10m cross-streets (x = 100, z = 100)
-        let dash_len = 3.6;
+    for &(s0, s1) in &seg_spans {
+        let len_uv = (s1 - s0) / 8.0;
+        // Double-amber avenue centerline (paired across chunk borders with zero z-fighting)
+        meshes.add_rect_xz_uv(MaterialId::RoadMarkings, seam_off, s0, seam_off + stripe_w, s1, MARKING_Y, 0.0, 0.0, 1.0, len_uv, center_amber);
+        meshes.add_rect_xz_uv(MaterialId::RoadMarkings, CHUNK_SIZE - seam_off - stripe_w, s0, CHUNK_SIZE - seam_off, s1, MARKING_Y, 0.0, 0.0, 1.0, len_uv, center_amber);
+        meshes.add_rect_xz_uv(MaterialId::RoadMarkings, s0, seam_off, s1, seam_off + stripe_w, MARKING_Y, 0.0, 0.0, len_uv, 1.0, center_amber);
+        meshes.add_rect_xz_uv(MaterialId::RoadMarkings, s0, CHUNK_SIZE - seam_off - stripe_w, s1, CHUNK_SIZE - seam_off, MARKING_Y, 0.0, 0.0, len_uv, 1.0, center_amber);
+
+        // Subtle dashed white lane dividers on internal cross-streets
+        let dash_len = 3.8;
         let dash_gap = 4.2;
         let mut p = s0 + 1.0;
         while p + dash_len < s1 - 1.0 {
-            mesh.add_rect_xz(99.90, p, 100.10, p + dash_len, MARKING_Y, lane_white);
-            mesh.add_rect_xz(p, 99.90, p + dash_len, 100.10, MARKING_Y, lane_white);
+            meshes.add_rect_xz_uv(MaterialId::RoadMarkings, 99.89, p, 100.11, p + dash_len, MARKING_Y, 0.0, 0.0, 1.0, 1.0, lane_white);
+            meshes.add_rect_xz_uv(MaterialId::RoadMarkings, p, 99.89, p + dash_len, 100.11, MARKING_Y, 0.0, 0.0, 1.0, 1.0, lane_white);
             p += dash_len + dash_gap;
         }
     }
 
-    // Crosswalk zebra stripes at the central 4-way intersection (100, 100)
-    add_crosswalk_x(mesh, 95.8, 104.2, 92.2, 94.8, lane_white);
-    add_crosswalk_x(mesh, 95.8, 104.2, 105.2, 107.8, lane_white);
-    add_crosswalk_z(mesh, 92.2, 94.8, 95.8, 104.2, lane_white);
-    add_crosswalk_z(mesh, 105.2, 107.8, 95.8, 104.2, lane_white);
+    // Zebra crosswalks at central 4-way intersection
+    add_crosswalk_x(meshes, 95.8, 104.2, 92.2, 94.8, lane_white);
+    add_crosswalk_x(meshes, 95.8, 104.2, 105.2, 107.8, lane_white);
+    add_crosswalk_z(meshes, 92.2, 94.8, 95.8, 104.2, lane_white);
+    add_crosswalk_z(meshes, 105.2, 107.8, 95.8, 104.2, lane_white);
 
-    // Crosswalk stripes at the 4 mid-border intersections (facing into the chunk)
-    add_crosswalk_x(mesh, 95.8, 104.2, OUTER_HALF_ROAD + 0.5, OUTER_HALF_ROAD + 3.0, lane_white);
-    add_crosswalk_x(
-        mesh,
-        95.8,
-        104.2,
-        CHUNK_SIZE - OUTER_HALF_ROAD - 3.0,
-        CHUNK_SIZE - OUTER_HALF_ROAD - 0.5,
-        lane_white,
-    );
-    add_crosswalk_z(mesh, OUTER_HALF_ROAD + 0.5, OUTER_HALF_ROAD + 3.0, 95.8, 104.2, lane_white);
-    add_crosswalk_z(
-        mesh,
-        CHUNK_SIZE - OUTER_HALF_ROAD - 3.0,
-        CHUNK_SIZE - OUTER_HALF_ROAD - 0.5,
-        95.8,
-        104.2,
-        lane_white,
-    );
+    // Mid-border crosswalks
+    add_crosswalk_x(meshes, 95.8, 104.2, OUTER_HALF_ROAD + 0.5, OUTER_HALF_ROAD + 3.0, lane_white);
+    add_crosswalk_x(meshes, 95.8, 104.2, CHUNK_SIZE - OUTER_HALF_ROAD - 3.0, CHUNK_SIZE - OUTER_HALF_ROAD - 0.5, lane_white);
+    add_crosswalk_z(meshes, OUTER_HALF_ROAD + 0.5, OUTER_HALF_ROAD + 3.0, 95.8, 104.2, lane_white);
+    add_crosswalk_z(meshes, CHUNK_SIZE - OUTER_HALF_ROAD - 3.0, CHUNK_SIZE - OUTER_HALF_ROAD - 0.5, 95.8, 104.2, lane_white);
 
-    // Crosswalk stripes along the 4 outer corner arterial entrances
+    // Outer corner arterial crosswalks
     for &start_z in &[OUTER_HALF_ROAD + 0.6, CHUNK_SIZE - OUTER_HALF_ROAD - 3.2] {
-        mesh.add_rect_xz(0.8, start_z, 2.0, start_z + 2.6, MARKING_Y, lane_white);
-        mesh.add_rect_xz(3.0, start_z, 4.2, start_z + 2.6, MARKING_Y, lane_white);
-        mesh.add_rect_xz(5.2, start_z, 6.4, start_z + 2.6, MARKING_Y, lane_white);
-
-        mesh.add_rect_xz(CHUNK_SIZE - 2.0, start_z, CHUNK_SIZE - 0.8, start_z + 2.6, MARKING_Y, lane_white);
-        mesh.add_rect_xz(CHUNK_SIZE - 4.2, start_z, CHUNK_SIZE - 3.0, start_z + 2.6, MARKING_Y, lane_white);
-        mesh.add_rect_xz(CHUNK_SIZE - 6.4, start_z, CHUNK_SIZE - 5.2, start_z + 2.6, MARKING_Y, lane_white);
+        for &ox in &[0.8, 3.0, 5.2] {
+            meshes.add_rect_xz_uv(MaterialId::RoadMarkings, ox, start_z, ox + 1.2, start_z + 2.6, MARKING_Y, 0.0, 0.0, 1.0, 1.0, lane_white);
+            meshes.add_rect_xz_uv(MaterialId::RoadMarkings, CHUNK_SIZE - ox - 1.2, start_z, CHUNK_SIZE - ox, start_z + 2.6, MARKING_Y, 0.0, 0.0, 1.0, 1.0, lane_white);
+        }
     }
     for &start_x in &[OUTER_HALF_ROAD + 0.6, CHUNK_SIZE - OUTER_HALF_ROAD - 3.2] {
-        mesh.add_rect_xz(start_x, 0.8, start_x + 2.6, 2.0, MARKING_Y, lane_white);
-        mesh.add_rect_xz(start_x, 3.0, start_x + 2.6, 4.2, MARKING_Y, lane_white);
-        mesh.add_rect_xz(start_x, 5.2, start_x + 2.6, 6.4, MARKING_Y, lane_white);
-
-        mesh.add_rect_xz(start_x, CHUNK_SIZE - 2.0, start_x + 2.6, CHUNK_SIZE - 0.8, MARKING_Y, lane_white);
-        mesh.add_rect_xz(start_x, CHUNK_SIZE - 4.2, start_x + 2.6, CHUNK_SIZE - 3.0, MARKING_Y, lane_white);
-        mesh.add_rect_xz(start_x, CHUNK_SIZE - 6.4, start_x + 2.6, CHUNK_SIZE - 5.2, MARKING_Y, lane_white);
+        for &oz in &[0.8, 3.0, 5.2] {
+            meshes.add_rect_xz_uv(MaterialId::RoadMarkings, start_x, oz, start_x + 2.6, oz + 1.2, MARKING_Y, 0.0, 0.0, 1.0, 1.0, lane_white);
+            meshes.add_rect_xz_uv(MaterialId::RoadMarkings, start_x, CHUNK_SIZE - oz - 1.2, start_x + 2.6, CHUNK_SIZE - oz, MARKING_Y, 0.0, 0.0, 1.0, 1.0, lane_white);
+        }
     }
 }
 
-fn add_crosswalk_x(mesh: &mut MeshBuilder, x0: f32, x1: f32, z0: f32, z1: f32, color: [f32; 3]) {
+fn add_crosswalk_x(meshes: &mut ChunkMeshSet, x0: f32, x1: f32, z0: f32, z1: f32, color: [f32; 3]) {
     let count = 5;
-    let total = x1 - x0;
-    let step = total / count as f32;
+    let step = (x1 - x0) / count as f32;
     for i in 0..count {
         let sx0 = x0 + i as f32 * step + step * 0.18;
         let sx1 = x0 + (i + 1) as f32 * step - step * 0.18;
-        mesh.add_rect_xz(sx0, z0, sx1, z1, MARKING_Y, color);
+        meshes.add_rect_xz_uv(MaterialId::RoadMarkings, sx0, z0, sx1, z1, MARKING_Y, 0.0, 0.0, 1.0, 1.0, color);
     }
 }
 
-fn add_crosswalk_z(mesh: &mut MeshBuilder, x0: f32, x1: f32, z0: f32, z1: f32, color: [f32; 3]) {
+fn add_crosswalk_z(meshes: &mut ChunkMeshSet, x0: f32, x1: f32, z0: f32, z1: f32, color: [f32; 3]) {
     let count = 5;
-    let total = z1 - z0;
-    let step = total / count as f32;
+    let step = (z1 - z0) / count as f32;
     for i in 0..count {
         let sz0 = z0 + i as f32 * step + step * 0.18;
         let sz1 = z0 + (i + 1) as f32 * step - step * 0.18;
-        mesh.add_rect_xz(x0, sz0, x1, sz1, MARKING_Y, color);
+        meshes.add_rect_xz_uv(MaterialId::RoadMarkings, x0, sz0, x1, sz1, MARKING_Y, 0.0, 0.0, 1.0, 1.0, color);
     }
 }
 
-/// Raised sidewalk/footpath frame surrounding the inner buildable plot with vertical curb edges.
 #[allow(clippy::too_many_arguments)]
 fn build_footpath_ring(
-    mesh: &mut MeshBuilder,
+    meshes: &mut ChunkMeshSet,
     bx0: f32,
     bz0: f32,
     bx1: f32,
@@ -359,103 +369,30 @@ fn build_footpath_ring(
     px1: f32,
     pz1: f32,
 ) {
-    let top_c = hex_rgb(0xC9C6BE);
-    let top_alt = hex_rgb(0xC0BDB4);
-    let curb_c = hex_rgb(0x939088);
+    let top_tint = hex_rgb(0xF6F4EE);
+    let curb_tint = hex_rgb(0xB8B5AE);
 
-    // 4 non-overlapping footpath strips at y = CURB_Y
-    mesh.add_rect_xz(bx0, bz0, bx1, pz0, CURB_Y, top_c); // North strip
-    mesh.add_rect_xz(bx0, pz1, bx1, bz1, CURB_Y, top_c); // South strip
-    mesh.add_rect_xz(bx0, pz0, px0, pz1, CURB_Y, top_alt); // West strip
-    mesh.add_rect_xz(px1, pz0, bx1, pz1, CURB_Y, top_alt); // East strip
+    meshes.add_rect_xz(MaterialId::Sidewalk, bx0, bz0, bx1, pz0, CURB_Y, 6.0, top_tint);
+    meshes.add_rect_xz(MaterialId::Sidewalk, bx0, pz1, bx1, bz1, CURB_Y, 6.0, top_tint);
+    meshes.add_rect_xz(MaterialId::Sidewalk, bx0, pz0, px0, pz1, CURB_Y, 6.0, top_tint);
+    meshes.add_rect_xz(MaterialId::Sidewalk, px1, pz0, bx1, pz1, CURB_Y, 6.0, top_tint);
 
-    // Crisp outer curb vertical faces dropping from CURB_Y to ROAD_Y
-    // North face (-Z)
-    mesh.add_quad_oriented(
-        [bx1, CURB_Y, bz0],
-        [bx1, ROAD_Y, bz0],
-        [bx0, ROAD_Y, bz0],
-        [bx0, CURB_Y, bz0],
-        [0.0, 0.0, -1.0],
-        shade_rgb(curb_c, 0.92),
-    );
-    // South face (+Z)
-    mesh.add_quad_oriented(
-        [bx0, CURB_Y, bz1],
-        [bx0, ROAD_Y, bz1],
-        [bx1, ROAD_Y, bz1],
-        [bx1, CURB_Y, bz1],
-        [0.0, 0.0, 1.0],
-        shade_rgb(curb_c, 1.02),
-    );
-    // West face (-X)
-    mesh.add_quad_oriented(
-        [bx0, CURB_Y, bz0],
-        [bx0, ROAD_Y, bz0],
-        [bx0, ROAD_Y, bz1],
-        [bx0, CURB_Y, bz1],
-        [-1.0, 0.0, 0.0],
-        shade_rgb(curb_c, 0.88),
-    );
-    // East face (+X)
-    mesh.add_quad_oriented(
-        [bx1, CURB_Y, bz1],
-        [bx1, ROAD_Y, bz1],
-        [bx1, ROAD_Y, bz0],
-        [bx1, CURB_Y, bz0],
-        [1.0, 0.0, 0.0],
-        shade_rgb(curb_c, 0.97),
-    );
+    let inv = 1.0 / 4.0;
+    let cm = meshes.group_mut(MaterialId::Sidewalk);
+    let len_x = (bx1 - bx0) * inv;
+    let len_z = (bz1 - bz0) * inv;
+    let h = CURB_Y * inv;
+
+    cm.add_quad_oriented([bx1, CURB_Y, bz0], [bx1, ROAD_Y, bz0], [bx0, ROAD_Y, bz0], [bx0, CURB_Y, bz0], [0.0, h], [0.0, 0.0], [len_x, 0.0], [len_x, h], [0.0, 0.0, -1.0], curb_tint);
+    cm.add_quad_oriented([bx0, CURB_Y, bz1], [bx0, ROAD_Y, bz1], [bx1, ROAD_Y, bz1], [bx1, CURB_Y, bz1], [0.0, h], [0.0, 0.0], [len_x, 0.0], [len_x, h], [0.0, 0.0, 1.0], curb_tint);
+    cm.add_quad_oriented([bx0, CURB_Y, bz0], [bx0, ROAD_Y, bz0], [bx0, ROAD_Y, bz1], [bx0, CURB_Y, bz1], [0.0, h], [0.0, 0.0], [len_z, 0.0], [len_z, h], [-1.0, 0.0, 0.0], curb_tint);
+    cm.add_quad_oriented([bx1, CURB_Y, bz1], [bx1, ROAD_Y, bz1], [bx1, ROAD_Y, bz0], [bx1, CURB_Y, bz0], [0.0, h], [0.0, 0.0], [len_z, 0.0], [len_z, h], [1.0, 0.0, 0.0], curb_tint);
 }
 
-fn build_streetlights(mesh: &mut MeshBuilder) {
-    let pole_c = hex_rgb(0x47505B);
-    let lamp_c = hex_rgb(0xFFF3C4);
-
-    let positions_along = [26.0, 56.0, 86.0, 114.0, 144.0, 174.0];
-    let outer_edge = OUTER_HALF_ROAD + 0.85;
-    let far_outer = CHUNK_SIZE - OUTER_HALF_ROAD - 0.85;
-
-    for &p in &positions_along {
-        // West and East arterial footpaths
-        add_lamp_post(mesh, outer_edge, p, -1.0, 0.0, pole_c, lamp_c);
-        add_lamp_post(mesh, far_outer, p, 1.0, 0.0, pole_c, lamp_c);
-        // North and South arterial footpaths
-        add_lamp_post(mesh, p, outer_edge, 0.0, -1.0, pole_c, lamp_c);
-        add_lamp_post(mesh, p, far_outer, 0.0, 1.0, pole_c, lamp_c);
-    }
-}
-
-fn add_lamp_post(
-    mesh: &mut MeshBuilder,
-    x: f32,
-    z: f32,
-    arm_dx: f32,
-    arm_dz: f32,
-    pole_c: [f32; 3],
-    lamp_c: [f32; 3],
-) {
-    let pole_h = 6.2;
-    mesh.add_box_centered(x, CURB_Y, z, 0.22, pole_h, 0.22, pole_c, pole_c);
-    let arm_len = 1.4;
-    let lx = x + arm_dx * arm_len;
-    let lz = z + arm_dz * arm_len;
-    mesh.add_box_centered(
-        x + arm_dx * (arm_len * 0.5),
-        CURB_Y + pole_h - 0.14,
-        z + arm_dz * (arm_len * 0.5),
-        if arm_dx.abs() > 0.1 { arm_len } else { 0.16 },
-        0.14,
-        if arm_dz.abs() > 0.1 { arm_len } else { 0.16 },
-        pole_c,
-        pole_c,
-    );
-    mesh.add_box_centered(lx, CURB_Y + pole_h - 0.30, lz, 0.42, 0.16, 0.42, lamp_c, pole_c);
-}
-
-/// Academic Campus Quad: lush lawn, paved courtyard walkway, limestone/brick halls, optional clock tower.
+#[allow(clippy::too_many_arguments)]
 fn build_campus_quad_block(
-    mesh: &mut MeshBuilder,
+    meshes: &mut ChunkMeshSet,
+    tree_instances: &mut Vec<f32>,
     rng: &mut Rng,
     px0: f32,
     pz0: f32,
@@ -463,26 +400,24 @@ fn build_campus_quad_block(
     pz1: f32,
     include_clock_tower: bool,
 ) -> (u32, u32) {
-    let lawn = hex_rgb(0x6FA063);
-    let path_c = hex_rgb(0xD8D1C4);
-    let roof_palette = [0x4B5563, 0x8B4A3A, 0x3D5166, 0x6A4E42];
-    let wall_palette = [0xE4D8C3, 0xD9C8B0, 0xB86F5B, 0xDDD6C8, 0xC9B9A0];
-    let glass = hex_rgb(0x4C6B82);
+    let lawn_tint = hex_rgb(0xEEF4E8);
+    let path_tint = hex_rgb(0xF3EFE6);
+    let roof_palette = [0x6E7885, 0x9C604E, 0x5B6E82, 0x7A6054];
+    let stucco_palette = [0xF5ECDC, 0xECE0CC, 0xE6DED0, 0xF0E6D6];
+    let brick_palette = [0xC9806B, 0xBA7260, 0xD1937C];
 
-    mesh.add_rect_xz(px0, pz0, px1, pz1, PLOT_Y, lawn);
+    meshes.add_rect_xz(MaterialId::Grass, px0, pz0, px1, pz1, PLOT_Y, 14.0, lawn_tint);
 
     let mx = (px0 + px1) * 0.5;
     let mz = (pz0 + pz1) * 0.5;
 
-    // Cross walkway slightly elevated for crisp visual hierarchy
-    mesh.add_rect_xz(mx - 2.6, pz0, mx + 2.6, pz1, PLOT_Y + 0.02, path_c);
-    mesh.add_rect_xz(px0, mz - 2.6, px1, mz + 2.6, PLOT_Y + 0.02, path_c);
-    mesh.add_rect_xz(mx - 8.5, mz - 8.5, mx + 8.5, mz + 8.5, PLOT_Y + 0.03, shade_rgb(path_c, 1.03));
+    meshes.add_rect_xz(MaterialId::Sidewalk, mx - 2.6, pz0, mx + 2.6, pz1, PLOT_Y + 0.025, 6.0, path_tint);
+    meshes.add_rect_xz(MaterialId::Sidewalk, px0, mz - 2.6, px1, mz + 2.6, PLOT_Y + 0.025, 6.0, path_tint);
+    meshes.add_rect_xz(MaterialId::Sidewalk, mx - 8.5, mz - 8.5, mx + 8.5, mz + 8.5, PLOT_Y + 0.035, 5.5, hex_rgb(0xFAF6EE));
 
     let mut buildings = 0u32;
     let mut trees = 0u32;
 
-    // Place 2-3 academic halls on opposite corners of the quad
     let slots = [
         (px0 + 4.0, pz0 + 4.0, mx - 6.0, mz - 6.0),
         (mx + 6.0, pz0 + 4.0, px1 - 4.0, mz - 6.0),
@@ -494,100 +429,97 @@ fn build_campus_quad_block(
         let should_build = if include_clock_tower {
             si != 3
         } else {
-            si == 0 || si == 2 || rng.chance(0.55)
+            si == 0 || si == 2 || rng.chance(0.58)
         };
 
         if should_build {
-            let wall_c = hex_rgb(*rng.pick(&wall_palette));
+            let use_brick = rng.chance(0.45);
+            let wall_mat = if use_brick {
+                MaterialId::FacadeBrick
+            } else {
+                MaterialId::FacadeStucco
+            };
+            let wall_c = hex_rgb(if use_brick {
+                *rng.pick(&brick_palette)
+            } else {
+                *rng.pick(&stucco_palette)
+            });
             let roof_c = hex_rgb(*rng.pick(&roof_palette));
+
             let w = (sx1 - sx0) * rng.range_f32(0.72, 0.94);
             let d = (sz1 - sz0) * rng.range_f32(0.62, 0.88);
             let bx = (sx0 + sx1) * 0.5;
             let bz = (sz0 + sz1) * 0.5;
             let stories = rng.range_usize(2, 5);
-            let h = stories as f32 * 3.8;
+            let floor_h = 3.8;
+            let h = stories as f32 * floor_h;
 
             let x0 = bx - w * 0.5;
             let x1 = bx + w * 0.5;
             let z0 = bz - d * 0.5;
             let z1 = bz + d * 0.5;
 
-            // Stone plinth base
-            mesh.add_box_bounds(x0 - 0.5, PLOT_Y, z0 - 0.5, x1 + 0.5, PLOT_Y + 0.9, z1 + 0.5, hex_rgb(0xB8B1A4), hex_rgb(0xC9C2B6));
+            // Stone plinth
+            meshes.add_box_bounds(MaterialId::Sidewalk, MaterialId::Sidewalk, x0 - 0.5, PLOT_Y, z0 - 0.5, x1 + 0.5, PLOT_Y + 0.95, z1 + 0.5, 5.0, 5.0, hex_rgb(0xCFC9BD), hex_rgb(0xDBD5C9));
             // Main hall body
-            mesh.add_box_bounds(x0, PLOT_Y + 0.9, z0, x1, PLOT_Y + 0.9 + h, z1, wall_c, shade_rgb(wall_c, 0.94));
-            // Window bands
-            mesh.add_window_bands(x0, z0, x1, z1, PLOT_Y + 0.9, PLOT_Y + 0.9 + h, 3.8, glass);
-            // Roof cornice trim
-            mesh.add_box_bounds(x0 - 0.4, PLOT_Y + 0.9 + h, z0 - 0.4, x1 + 0.4, PLOT_Y + 1.4 + h, z1 + 0.4, hex_rgb(0xEDE6D8), hex_rgb(0xF3EEE4));
-            // Pitched gable roof
-            let ridge_h = rng.range_f32(3.6, 5.4);
-            mesh.add_gable_roof(
-                x0 - 0.5,
-                z0 - 0.5,
-                x1 + 0.5,
-                z1 + 0.5,
-                PLOT_Y + 1.4 + h,
-                ridge_h,
-                w >= d,
-                roof_c,
-                wall_c,
-            );
+            meshes.add_box_bounds(wall_mat, wall_mat, x0, PLOT_Y + 0.95, z0, x1, PLOT_Y + 0.95 + h, z1, 7.5, 7.5, wall_c, shade_rgb(wall_c, 0.95));
+            // Reflective glass windows with selective warm emissive interior rooms
+            meshes.add_window_facade_bands(x0, z0, x1, z1, PLOT_Y + 0.95, PLOT_Y + 0.95 + h, floor_h, rng.next_f32(), rng.next_f32());
+            // Cornice trim
+            meshes.add_box_bounds(MaterialId::Sidewalk, MaterialId::Sidewalk, x0 - 0.45, PLOT_Y + 0.95 + h, z0 - 0.45, x1 + 0.45, PLOT_Y + 1.48 + h, z1 + 0.45, 5.0, 5.0, hex_rgb(0xF5F0E6), hex_rgb(0xFAF6EE));
+            // Gabled roof
+            meshes.add_gable_roof(MaterialId::Roof, wall_mat, x0 - 0.55, z0 - 0.55, x1 + 0.55, z1 + 0.55, PLOT_Y + 1.48 + h, rng.range_f32(3.6, 5.4), w >= d, roof_c, wall_c);
             buildings += 1;
 
-            // Add campus signature clock tower on origin block
             if include_clock_tower && si == 0 {
                 let tx = x1 - 4.0;
                 let tz = z1 - 4.0;
-                let tower_h = h + 18.0;
-                mesh.add_box_centered(tx, PLOT_Y + 0.9, tz, 6.2, tower_h, 6.2, shade_rgb(wall_c, 1.03), shade_rgb(wall_c, 0.95));
-                // Clock faces accent
-                let face_c = hex_rgb(0xF8F5EE);
-                let face_y = PLOT_Y + 0.9 + tower_h - 4.2;
-                mesh.add_box_centered(tx, face_y, tz, 6.45, 2.6, 2.6, face_c, face_c);
-                mesh.add_box_centered(tx, face_y, tz, 2.6, 2.6, 6.45, face_c, face_c);
-                // Spire pyramid roof
-                mesh.add_pyramid_roof(tx - 3.6, tz - 3.6, tx + 3.6, tz + 3.6, PLOT_Y + 0.9 + tower_h, 7.8, hex_rgb(0x3B5368));
+                let tower_h = h + 18.5;
+                meshes.add_box_centered(MaterialId::FacadeStucco, MaterialId::Sidewalk, tx, PLOT_Y + 0.95, tz, 6.2, tower_h, 6.2, 6.5, 5.0, hex_rgb(0xF5ECDC), hex_rgb(0xEDE6D8));
+                // Glowing clock faces using GlassWindow emissive accent band
+                let face_y = PLOT_Y + 0.95 + tower_h - 4.2;
+                meshes.add_box_centered(MaterialId::GlassWindow, MaterialId::Sidewalk, tx, face_y, tz, 6.45, 2.7, 2.7, 2.7, 4.0, hex_rgb(0xFFF3D4), hex_rgb(0xEDE6D8));
+                meshes.add_box_centered(MaterialId::GlassWindow, MaterialId::Sidewalk, tx, face_y, tz, 2.7, 2.7, 6.45, 2.7, 4.0, hex_rgb(0xFFF3D4), hex_rgb(0xEDE6D8));
+                // Spire
+                meshes.add_pyramid_roof(MaterialId::Roof, tx - 3.7, tz - 3.7, tx + 3.7, tz + 3.7, PLOT_Y + 0.95 + tower_h, 8.2, hex_rgb(0x4F687E));
             }
         } else {
-            // Courtyard grove of trees
             let count = rng.range_usize(3, 6);
             for _ in 0..count {
                 let tx = rng.range_f32(sx0 + 3.5, sx1 - 3.5);
                 let tz = rng.range_f32(sz0 + 3.5, sz1 - 3.5);
-                add_tree(mesh, tx, PLOT_Y, tz, rng.range_f32(0.95, 1.45), rng);
+                push_tree(tree_instances, tx, PLOT_Y, tz, rng.range_f32(1.0, 1.5), rng);
                 trees += 1;
             }
         }
     }
 
-    // Center quad sculpture pedestal
-    mesh.add_prism(mx, PLOT_Y + 0.03, mz, 2.6, 2.2, 0.7, 8, hex_rgb(0xACA69C), hex_rgb(0xC5BFB5));
-    mesh.add_prism(mx, PLOT_Y + 0.73, mz, 0.85, 0.55, 2.4, 6, hex_rgb(0xD9D4CB), hex_rgb(0xE8E4DC));
+    // Quad sculpture pedestal
+    meshes.add_prism(MaterialId::Sidewalk, MaterialId::Sidewalk, mx, PLOT_Y + 0.035, mz, 2.6, 2.2, 0.72, 8, 4.0, hex_rgb(0xC9C3B8), hex_rgb(0xDED8CD));
+    meshes.add_prism(MaterialId::Sidewalk, MaterialId::Sidewalk, mx, PLOT_Y + 0.755, mz, 0.85, 0.55, 2.5, 6, 3.0, hex_rgb(0xECE7DE), hex_rgb(0xF6F2EA));
 
     (buildings, trees)
 }
 
-/// Modern Civic / Innovation Mid-Rise District: stone plaza with stepped glass & concrete towers.
+#[allow(clippy::too_many_arguments)]
 fn build_civic_midrise_block(
-    mesh: &mut MeshBuilder,
+    meshes: &mut ChunkMeshSet,
+    tree_instances: &mut Vec<f32>,
     rng: &mut Rng,
     px0: f32,
     pz0: f32,
     px1: f32,
     pz1: f32,
 ) -> (u32, u32) {
-    let plaza_c = hex_rgb(0xC7C9CC);
-    let wall_palette = [0xD5DCE3, 0xBAC4CE, 0x8F9CAA, 0xE2DFD9, 0x6F7E8D];
-    let trim_c = hex_rgb(0xEDF0F3);
-    let glass_palette = [0x36546D, 0x2F4E66, 0x41647E, 0x2C4558];
+    let plaza_tint = hex_rgb(0xDFDFE2);
+    let stucco_palette = [0xEDF0F2, 0xD8DFE6, 0xE6E4DF, 0xC8D1DA];
+    let trim_tint = hex_rgb(0xF2F4F6);
 
-    mesh.add_rect_xz(px0, pz0, px1, pz1, PLOT_Y, plaza_c);
+    meshes.add_rect_xz(MaterialId::Sidewalk, px0, pz0, px1, pz1, PLOT_Y, 6.5, plaza_tint);
 
-    // Subtle inset plaza planter lawns
     let mx = (px0 + px1) * 0.5;
     let mz = (pz0 + pz1) * 0.5;
-    mesh.add_rect_xz(mx - 4.0, mz - 4.0, mx + 4.0, mz + 4.0, PLOT_Y + 0.05, hex_rgb(0x6D9965));
+    meshes.add_rect_xz(MaterialId::Grass, mx - 4.2, mz - 4.2, mx + 4.2, mz + 4.2, PLOT_Y + 0.04, 12.0, hex_rgb(0xEEF4E8));
 
     let mut buildings = 0u32;
     let mut trees = 0u32;
@@ -600,16 +532,15 @@ fn build_civic_midrise_block(
     ];
 
     for &(sx0, sz0, sx1, sz1) in &slots {
-        if rng.chance(0.12) {
-            // Open pocket plaza with trees
-            mesh.add_rect_xz(sx0 + 1.5, sz0 + 1.5, sx1 - 1.5, sz1 - 1.5, PLOT_Y + 0.03, hex_rgb(0x709C68));
+        if rng.chance(0.14) {
+            meshes.add_rect_xz(MaterialId::Grass, sx0 + 1.5, sz0 + 1.5, sx1 - 1.5, sz1 - 1.5, PLOT_Y + 0.03, 12.0, hex_rgb(0xEEF4E8));
             for _ in 0..4 {
-                add_tree(
-                    mesh,
+                push_tree(
+                    tree_instances,
                     rng.range_f32(sx0 + 4.0, sx1 - 4.0),
                     PLOT_Y + 0.03,
                     rng.range_f32(sz0 + 4.0, sz1 - 4.0),
-                    rng.range_f32(0.95, 1.35),
+                    rng.range_f32(0.95, 1.38),
                     rng,
                 );
                 trees += 1;
@@ -619,21 +550,17 @@ fn build_civic_midrise_block(
 
         let cx = (sx0 + sx1) * 0.5;
         let cz = (sz0 + sz1) * 0.5;
-        let max_w = sx1 - sx0;
-        let max_d = sz1 - sz0;
-        let w = max_w * rng.range_f32(0.72, 0.92);
-        let d = max_d * rng.range_f32(0.72, 0.92);
-        let wall_c = hex_rgb(*rng.pick(&wall_palette));
-        let glass_c = hex_rgb(*rng.pick(&glass_palette));
+        let w = (sx1 - sx0) * rng.range_f32(0.72, 0.92);
+        let d = (sz1 - sz0) * rng.range_f32(0.72, 0.92);
+        let wall_c = hex_rgb(*rng.pick(&stucco_palette));
+        let floor_h = 3.6;
         let stories = rng.range_usize(5, 12);
-        let h = stories as f32 * 3.6;
+        let h = stories as f32 * floor_h;
 
-        // Podium base
         let podium_h = (h * 0.24).clamp(4.2, 8.5);
-        mesh.add_box_centered(cx, PLOT_Y, cz, w, podium_h, d, shade_rgb(wall_c, 0.94), hex_rgb(0xAEB5BC));
-        mesh.add_window_bands(cx - w * 0.5, cz - d * 0.5, cx + w * 0.5, cz + d * 0.5, PLOT_Y + 0.4, PLOT_Y + podium_h, 3.6, glass_c);
+        meshes.add_box_centered(MaterialId::FacadeStucco, MaterialId::Roof, cx, PLOT_Y, cz, w, podium_h, d, 8.0, 6.0, shade_rgb(wall_c, 0.94), hex_rgb(0xA4ACB5));
+        meshes.add_window_facade_bands(cx - w * 0.5, cz - d * 0.5, cx + w * 0.5, cz + d * 0.5, PLOT_Y + 0.35, PLOT_Y + podium_h, floor_h, rng.next_f32(), rng.next_f32());
 
-        // Stepped tower setback
         let tw = w * rng.range_f32(0.68, 0.86);
         let td = d * rng.range_f32(0.68, 0.86);
         let tx0 = cx - tw * 0.5;
@@ -641,55 +568,55 @@ fn build_civic_midrise_block(
         let tz0 = cz - td * 0.5;
         let tz1 = cz + td * 0.5;
 
-        mesh.add_box_bounds(tx0, PLOT_Y + podium_h, tz0, tx1, PLOT_Y + h, tz1, wall_c, hex_rgb(0x9FA7AF));
-        mesh.add_window_bands(tx0, tz0, tx1, tz1, PLOT_Y + podium_h, PLOT_Y + h, 3.6, glass_c);
+        meshes.add_box_bounds(MaterialId::FacadeStucco, MaterialId::Roof, tx0, PLOT_Y + podium_h, tz0, tx1, PLOT_Y + h, tz1, 8.0, 6.0, wall_c, hex_rgb(0x9BA3AC));
+        meshes.add_window_facade_bands(tx0, tz0, tx1, tz1, PLOT_Y + podium_h, PLOT_Y + h, floor_h, rng.next_f32(), rng.next_f32());
 
-        // Crisp parapet rim
-        mesh.add_box_bounds(tx0 - 0.2, PLOT_Y + h, tz0 - 0.2, tx1 + 0.2, PLOT_Y + h + 0.8, tz1 + 0.2, trim_c, hex_rgb(0x959CA4));
+        meshes.add_box_bounds(MaterialId::Sidewalk, MaterialId::Roof, tx0 - 0.22, PLOT_Y + h, tz0 - 0.22, tx1 + 0.22, PLOT_Y + h + 0.8, tz1 + 0.22, 5.0, 5.0, trim_tint, hex_rgb(0x929AA3));
 
         // Mechanical rooftop penthouse
         let pw = tw * 0.42;
         let pd = td * 0.36;
-        mesh.add_box_centered(
+        meshes.add_box_centered(
+            MaterialId::Sidewalk,
+            MaterialId::Roof,
             cx + rng.range_f32(-tw * 0.12, tw * 0.12),
             PLOT_Y + h + 0.8,
             cz + rng.range_f32(-td * 0.12, td * 0.12),
             pw,
             rng.range_f32(2.2, 4.2),
             pd,
-            hex_rgb(0x7C8691),
-            hex_rgb(0x6E7782),
+            5.0,
+            5.0,
+            hex_rgb(0x9DA5AE),
+            hex_rgb(0x838B95),
         );
         buildings += 1;
     }
 
-    // Center plaza accent tree
-    add_tree(mesh, mx, PLOT_Y + 0.05, mz, 1.3, rng);
+    push_tree(tree_instances, mx, PLOT_Y + 0.04, mz, 1.35, rng);
     trees += 1;
 
     (buildings, trees)
 }
 
-/// University Village / Residential Block: smaller cozy buildings, sloped roofs, green courtyards.
+#[allow(clippy::too_many_arguments)]
 fn build_residential_block(
-    mesh: &mut MeshBuilder,
+    meshes: &mut ChunkMeshSet,
+    tree_instances: &mut Vec<f32>,
     rng: &mut Rng,
     px0: f32,
     pz0: f32,
     px1: f32,
     pz1: f32,
 ) -> (u32, u32) {
-    let grass_c = hex_rgb(0x79A66A);
-    let wall_palette = [0xEADFD0, 0xDFC7AD, 0xC9B4A1, 0xCDD4C9, 0xD8B4A0, 0xE7E1D6];
-    let roof_palette = [0xA45A45, 0x625B58, 0x4E616F, 0x8A5243];
-    let glass_c = hex_rgb(0x4F697D);
+    let stucco_palette = [0xF4EAE0, 0xEED8C2, 0xDDE2D8, 0xF0E9DE];
+    let brick_palette = [0xCA8770, 0xBE7A66, 0xD49D83];
+    let roof_palette = [0xAE644E, 0x6E6764, 0x5B6F7D, 0x935C4C];
 
-    mesh.add_rect_xz(px0, pz0, px1, pz1, PLOT_Y, grass_c);
+    meshes.add_rect_xz(MaterialId::Grass, px0, pz0, px1, pz1, PLOT_Y, 13.0, hex_rgb(0xF0F5EA));
 
     let mx = (px0 + px1) * 0.5;
-    let mz = (pz0 + pz1) * 0.5;
-    // Narrow courtyard footpath
-    mesh.add_rect_xz(mx - 1.5, pz0, mx + 1.5, pz1, PLOT_Y + 0.02, hex_rgb(0xCEC7BA));
+    meshes.add_rect_xz(MaterialId::Sidewalk, mx - 1.5, pz0, mx + 1.5, pz1, PLOT_Y + 0.025, 5.5, hex_rgb(0xEFEAE0));
 
     let mut buildings = 0u32;
     let mut trees = 0u32;
@@ -707,14 +634,7 @@ fn build_residential_block(
             let sz1 = pz0 + 3.0 + (iz + 1) as f32 * cell_d - 2.5;
 
             if rng.chance(0.22) {
-                add_tree(
-                    mesh,
-                    (sx0 + sx1) * 0.5,
-                    PLOT_Y,
-                    (sz0 + sz1) * 0.5,
-                    rng.range_f32(1.0, 1.4),
-                    rng,
-                );
+                push_tree(tree_instances, (sx0 + sx1) * 0.5, PLOT_Y, (sz0 + sz1) * 0.5, rng.range_f32(1.0, 1.45), rng);
                 trees += 1;
                 continue;
             }
@@ -723,9 +643,13 @@ fn build_residential_block(
             let d = (sz1 - sz0) * rng.range_f32(0.68, 0.90);
             let cx = (sx0 + sx1) * 0.5;
             let cz = (sz0 + sz1) * 0.5;
+            let floor_h = 3.4;
             let stories = rng.range_usize(2, 4);
-            let h = stories as f32 * 3.4;
-            let wall_c = hex_rgb(*rng.pick(&wall_palette));
+            let h = stories as f32 * floor_h;
+
+            let use_brick = rng.chance(0.38);
+            let wall_mat = if use_brick { MaterialId::FacadeBrick } else { MaterialId::FacadeStucco };
+            let wall_c = hex_rgb(if use_brick { *rng.pick(&brick_palette) } else { *rng.pick(&stucco_palette) });
             let roof_c = hex_rgb(*rng.pick(&roof_palette));
 
             let x0 = cx - w * 0.5;
@@ -733,42 +657,23 @@ fn build_residential_block(
             let z0 = cz - d * 0.5;
             let z1 = cz + d * 0.5;
 
-            mesh.add_box_bounds(x0, PLOT_Y, z0, x1, PLOT_Y + h, z1, wall_c, shade_rgb(wall_c, 0.92));
-            mesh.add_window_bands(x0, z0, x1, z1, PLOT_Y, PLOT_Y + h, 3.4, glass_c);
+            meshes.add_box_bounds(wall_mat, wall_mat, x0, PLOT_Y, z0, x1, PLOT_Y + h, z1, 6.8, 6.8, wall_c, shade_rgb(wall_c, 0.94));
+            meshes.add_window_facade_bands(x0, z0, x1, z1, PLOT_Y, PLOT_Y + h, floor_h, rng.next_f32(), rng.next_f32());
 
             if rng.chance(0.65) {
-                mesh.add_gable_roof(
-                    x0 - 0.35,
-                    z0 - 0.35,
-                    x1 + 0.35,
-                    z1 + 0.35,
-                    PLOT_Y + h,
-                    rng.range_f32(2.6, 4.2),
-                    w >= d,
-                    roof_c,
-                    wall_c,
-                );
+                meshes.add_gable_roof(MaterialId::Roof, wall_mat, x0 - 0.35, z0 - 0.35, x1 + 0.35, z1 + 0.35, PLOT_Y + h, rng.range_f32(2.6, 4.2), w >= d, roof_c, wall_c);
             } else {
-                mesh.add_box_bounds(
-                    x0 - 0.25,
-                    PLOT_Y + h,
-                    z0 - 0.25,
-                    x1 + 0.25,
-                    PLOT_Y + h + 0.55,
-                    z1 + 0.25,
-                    hex_rgb(0xEDE8DF),
-                    hex_rgb(0x8C8983),
-                );
+                meshes.add_box_bounds(MaterialId::Sidewalk, MaterialId::Roof, x0 - 0.25, PLOT_Y + h, z0 - 0.25, x1 + 0.25, PLOT_Y + h + 0.55, z1 + 0.25, 5.0, 5.0, hex_rgb(0xF5F0E6), hex_rgb(0x9A9690));
             }
             buildings += 1;
 
             if rng.chance(0.55) {
-                add_tree(
-                    mesh,
+                push_tree(
+                    tree_instances,
                     if ix == 0 { sx0 - 1.2 } else { sx1 + 1.2 },
                     PLOT_Y,
                     cz + rng.range_f32(-4.0, 4.0),
-                    rng.range_f32(0.85, 1.25),
+                    rng.range_f32(0.88, 1.28),
                     rng,
                 );
                 trees += 1;
@@ -776,41 +681,34 @@ fn build_residential_block(
         }
     }
 
-    let _ = mz;
     (buildings, trees)
 }
 
-/// Central Campus Green / Park Block: open turf, paved walkways, central fountain, scattered groves.
+#[allow(clippy::too_many_arguments)]
 fn build_park_block(
-    mesh: &mut MeshBuilder,
+    meshes: &mut ChunkMeshSet,
+    tree_instances: &mut Vec<f32>,
     rng: &mut Rng,
     px0: f32,
     pz0: f32,
     px1: f32,
     pz1: f32,
 ) -> (u32, u32) {
-    let park_grass = hex_rgb(0x649A5B);
-    let path_c = hex_rgb(0xD5CEBF);
-    let stone_c = hex_rgb(0xB8B4AC);
-    let water_c = hex_rgb(0x4EA3C4);
-
-    mesh.add_rect_xz(px0, pz0, px1, pz1, PLOT_Y, park_grass);
+    meshes.add_rect_xz(MaterialId::Grass, px0, pz0, px1, pz1, PLOT_Y, 14.0, hex_rgb(0xE8F3E2));
 
     let mx = (px0 + px1) * 0.5;
     let mz = (pz0 + pz1) * 0.5;
 
-    // Cross paths + central circular/octagonal plaza
-    mesh.add_rect_xz(mx - 2.4, pz0, mx + 2.4, pz1, PLOT_Y + 0.02, path_c);
-    mesh.add_rect_xz(px0, mz - 2.4, px1, mz + 2.4, PLOT_Y + 0.02, path_c);
-    mesh.add_prism(mx, PLOT_Y + 0.02, mz, 11.0, 11.0, 0.06, 8, stone_c, path_c);
+    meshes.add_rect_xz(MaterialId::Sidewalk, mx - 2.4, pz0, mx + 2.4, pz1, PLOT_Y + 0.025, 5.5, hex_rgb(0xEFEAE0));
+    meshes.add_rect_xz(MaterialId::Sidewalk, px0, mz - 2.4, px1, mz + 2.4, PLOT_Y + 0.025, 5.5, hex_rgb(0xEFEAE0));
+    meshes.add_prism(MaterialId::Sidewalk, MaterialId::Sidewalk, mx, PLOT_Y + 0.025, mz, 11.2, 11.2, 0.08, 8, 5.5, hex_rgb(0xC9C4BA), hex_rgb(0xEDE8DF));
 
-    // Fountain basin + water disk + tiered spire
-    mesh.add_prism(mx, PLOT_Y + 0.08, mz, 5.2, 5.4, 0.65, 8, stone_c, hex_rgb(0xCBC7BF));
-    mesh.add_prism(mx, PLOT_Y + 0.12, mz, 4.4, 4.4, 0.52, 8, water_c, water_c);
-    mesh.add_prism(mx, PLOT_Y + 0.64, mz, 1.0, 0.7, 2.2, 6, stone_c, hex_rgb(0xDDDAD2));
-    mesh.add_prism(mx, PLOT_Y + 2.84, mz, 1.7, 1.9, 0.35, 8, stone_c, water_c);
+    // Fountain basin + reflective water disk + tiered spire
+    meshes.add_prism(MaterialId::Sidewalk, MaterialId::Sidewalk, mx, PLOT_Y + 0.105, mz, 5.2, 5.4, 0.65, 8, 4.0, hex_rgb(0xC8C4BC), hex_rgb(0xDEDAD2));
+    meshes.add_prism(MaterialId::Water, MaterialId::Water, mx, PLOT_Y + 0.145, mz, 4.45, 4.45, 0.52, 8, 3.5, hex_rgb(0xFFFFFF), hex_rgb(0xFFFFFF));
+    meshes.add_prism(MaterialId::Sidewalk, MaterialId::Sidewalk, mx, PLOT_Y + 0.665, mz, 1.0, 0.7, 2.2, 6, 3.0, hex_rgb(0xD8D4CC), hex_rgb(0xE6E2DA));
+    meshes.add_prism(MaterialId::Sidewalk, MaterialId::Water, mx, PLOT_Y + 2.865, mz, 1.7, 1.9, 0.35, 8, 3.0, hex_rgb(0xD2CEC6), hex_rgb(0xFFFFFF));
 
-    // Scatter clusters of trees around the four lawn quadrants
     let mut trees = 0u32;
     let quads = [
         (px0 + 4.5, pz0 + 4.5, mx - 8.5, mz - 8.5),
@@ -823,35 +721,10 @@ fn build_park_block(
         for _ in 0..count {
             let tx = rng.range_f32(qx0, qx1);
             let tz = rng.range_f32(qz0, qz1);
-            add_tree(mesh, tx, PLOT_Y, tz, rng.range_f32(0.9, 1.65), rng);
+            push_tree(tree_instances, tx, PLOT_Y, tz, rng.range_f32(0.95, 1.65), rng);
             trees += 1;
         }
     }
 
     (0, trees)
-}
-
-fn add_tree(mesh: &mut MeshBuilder, x: f32, base_y: f32, z: f32, scale: f32, rng: &mut Rng) {
-    let trunk_c = hex_rgb(0x6C4F3D);
-    let foliage_palette = [0x4B8B4C, 0x5A9B52, 0x3F7C47, 0x6AA355, 0x50894D];
-    let foliage_c = hex_rgb(*rng.pick(&foliage_palette));
-
-    let trunk_h = 2.6 * scale;
-    let trunk_r = 0.28 * scale;
-    mesh.add_prism(x, base_y, z, trunk_r, trunk_r * 0.72, trunk_h, 5, trunk_c, trunk_c);
-
-    let crown_r = 2.2 * scale;
-    let crown_h = 2.6 * scale;
-    mesh.add_canopy_cluster(x, base_y + trunk_h + crown_h * 0.55, z, crown_r, crown_h, foliage_c);
-
-    if rng.chance(0.45) {
-        mesh.add_canopy_cluster(
-            x + rng.range_f32(-0.8, 0.8) * scale,
-            base_y + trunk_h + crown_h * 1.15,
-            z + rng.range_f32(-0.8, 0.8) * scale,
-            crown_r * 0.65,
-            crown_h * 0.68,
-            shade_rgb(foliage_c, 1.09),
-        );
-    }
 }
