@@ -12,12 +12,18 @@ import { createWorldMaterialSet } from "@/lib/proceduralTextures";
 import {
   createAiCarGeometry,
   createAiTailLightGeometry,
-  createPedestrianBodyGeometry,
-  createPedestrianHeadGeometry,
-  createPlayerRig,
+  createPoliceCarRig,
   createVehicleRig,
+  type PoliceCarRig,
   type VehicleRig,
 } from "@/lib/gameEntities";
+import {
+  animateCharacterRig,
+  createCivilianRig,
+  createPoliceOfficerRig,
+  createProtagonistRig,
+  type CharacterRig,
+} from "@/lib/characterRigs";
 import {
   createAcUnitGeometry,
   createAutoRickshawGeometry,
@@ -129,14 +135,7 @@ const AI_CAR_PALETTE = [
   new THREE.Color(0x0f766e),
 ];
 
-const PED_OUTFIT_PALETTE = [
-  new THREE.Color(0xd97706),
-  new THREE.Color(0x0284c7),
-  new THREE.Color(0xbe123c),
-  new THREE.Color(0x15803d),
-  new THREE.Color(0x6d28d9),
-  new THREE.Color(0xe5e7eb),
-];
+const CHAR_CULL_DIST_SQ = 135 * 135;
 
 interface ChunkCellView {
   cx: number;
@@ -156,6 +155,12 @@ interface HudState {
   canEnter: boolean;
   speedKmh: number;
   cash: number;
+  wantedStars: number;
+  bustedFlash: number;
+  lastFine: number;
+  policeCarsCount: number;
+  policeOfficersCount: number;
+  pedCount: number;
   missionName: string;
   missionDist: number;
   missionTime: number;
@@ -275,6 +280,7 @@ export default function WorldCanvas() {
     camYaw: Math.PI,
     vehicles: null,
     aiCars: null,
+    policeCars: null,
     missionX: 100,
     missionZ: -193,
   });
@@ -295,6 +301,12 @@ export default function WorldCanvas() {
     canEnter: true,
     speedKmh: 0,
     cash: 500,
+    wantedStars: 0,
+    bustedFlash: 0,
+    lastFine: 0,
+    policeCarsCount: 0,
+    policeOfficersCount: 0,
+    pedCount: 0,
     missionName: "Vishwavidyalaya Metro",
     missionDist: 378,
     missionTime: 0,
@@ -451,15 +463,11 @@ export default function WorldCanvas() {
       metroLight: createMetroLightGeometry(),
       aiCar: createAiCarGeometry(),
       aiTail: createAiTailLightGeometry(),
-      pedBody: createPedestrianBodyGeometry(),
-      pedHead: createPedestrianHeadGeometry(),
     };
     const lightConeMat = createLightConeMaterial();
 
     const aiCarMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.35, metalness: 0.55 });
     const aiTailMat = new THREE.MeshStandardMaterial({ color: 0xff3b2f, emissive: new THREE.Color(0xff2211), emissiveIntensity: 2.2, toneMapped: false });
-    const pedBodyMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8 });
-    const pedHeadMat = new THREE.MeshStandardMaterial({ color: 0xc99268, roughness: 0.72 });
 
     const makeInst = (geo: THREE.BufferGeometry, mat: THREE.Material, cap: number, cast = false, recv = false) => {
       const m = new THREE.InstancedMesh(geo, mat, cap);
@@ -492,18 +500,19 @@ export default function WorldCanvas() {
       metroLights: makeInst(geos.metroLight, materialSet.metroLightMaterial, CAPS.metroLights),
       aiCars: makeInst(geos.aiCar, aiCarMat, CAPS.aiCars, true, true),
       aiTails: makeInst(geos.aiTail, aiTailMat, CAPS.aiCars),
-      pedBodies: makeInst(geos.pedBody, pedBodyMat, CAPS.pedestrians, true),
-      pedHeads: makeInst(geos.pedHead, pedHeadMat, CAPS.pedestrians, true),
     };
     inst.lightCones.renderOrder = 2;
 
     const cableMat = new THREE.LineBasicMaterial({ color: 0x1e2228, transparent: true, opacity: 0.72 });
     let cableLines: THREE.LineSegments | null = null;
 
-    // Articulated Player Character + Drivable Indian Vehicle Rigs
-    const playerRig = createPlayerRig();
+    // Articulated SkeletonUtils Protagonist, Civilian Pedestrians, Delhi Police & PCR Patrol Cars
+    const playerRig = createProtagonistRig();
     scene.add(playerRig.root);
     const vehicleRigs: VehicleRig[] = [];
+    const civilianRigs = new Map<number, CharacterRig>();
+    const policeOfficerRigs = new Map<number, CharacterRig>();
+    const policeCarRigs: PoliceCarRig[] = [];
 
     // Glowing Mission Checkpoint Beacon Pillar + Ground Ring
     const beaconGeo = new THREE.CylinderGeometry(4.2, 4.2, 46, 20, 1, true);
@@ -1057,16 +1066,12 @@ export default function WorldCanvas() {
         const nearestVehDist = pState[8];
         const inVehicle = inVehicleIdx >= 0;
 
-        // Sync third-person player rig
+        // Sync third-person SkeletonUtils protagonist rig
         playerRig.root.visible = !inVehicle;
         if (!inVehicle) {
           playerRig.root.position.set(px, py, pz);
           playerRig.root.rotation.y = pYaw;
-          const swing = pSpeed > 0.35 ? Math.sin(pAnim) * Math.min(0.75, pSpeed * 0.085) : 0;
-          playerRig.leftLeg.rotation.x = swing;
-          playerRig.rightLeg.rotation.x = -swing;
-          playerRig.leftArm.rotation.x = -swing * 0.75;
-          playerRig.rightArm.rotation.x = swing * 0.75;
+          animateCharacterRig(playerRig, pSpeed, pAnim, false);
         }
 
         // Sync drivable Indian vehicle rigs
@@ -1113,25 +1118,86 @@ export default function WorldCanvas() {
         inst.aiTails.instanceMatrix.needsUpdate = true;
         if (inst.aiCars.instanceColor) inst.aiCars.instanceColor.needsUpdate = true;
 
-        // Sync walking campus pedestrians InstancedMeshes
+        // Sync varied SkeletonUtils campus pedestrians (distance-culled for 60 FPS mobile)
         const pedState = manager.get_pedestrians_state();
-        let nPed = 0;
-        for (let i = 0; i < pedState.length && nPed < CAPS.pedestrians; i += 6) {
-          const bob = Math.abs(Math.sin(pedState[i + 4])) * 0.08;
-          dummy.position.set(pedState[i], pedState[i + 1] + bob, pedState[i + 2]);
-          dummy.rotation.set(0, pedState[i + 3], 0);
-          dummy.scale.set(1, 1, 1);
-          dummy.updateMatrix();
-          inst.pedBodies.setMatrixAt(nPed, dummy.matrix);
-          inst.pedHeads.setMatrixAt(nPed, dummy.matrix);
-          inst.pedBodies.setColorAt(nPed, PED_OUTFIT_PALETTE[Math.floor(pedState[i + 5]) % PED_OUTFIT_PALETTE.length]);
-          nPed++;
+        const pedCount = pedState.length / 6;
+        for (let i = 0; i < pedState.length; i += 6) {
+          const pedX = pedState[i], pedY = pedState[i + 1], pedZ = pedState[i + 2];
+          const pedYaw = pedState[i + 3], pedPhase = pedState[i + 4];
+          const seedId = Math.round(pedState[i + 5]);
+          let rig = civilianRigs.get(seedId);
+          if (!rig) {
+            rig = createCivilianRig(seedId);
+            scene.add(rig.root);
+            civilianRigs.set(seedId, rig);
+          }
+          const dSq = (pedX - px) * (pedX - px) + (pedZ - pz) * (pedZ - pz);
+          const visible = dSq < CHAR_CULL_DIST_SQ;
+          rig.root.visible = visible;
+          if (visible) {
+            rig.root.position.set(pedX, pedY, pedZ);
+            rig.root.rotation.y = pedYaw;
+            animateCharacterRig(rig, 1.8, pedPhase, false);
+          }
         }
-        inst.pedBodies.count = nPed;
-        inst.pedHeads.count = nPed;
-        inst.pedBodies.instanceMatrix.needsUpdate = true;
-        inst.pedHeads.instanceMatrix.needsUpdate = true;
-        if (inst.pedBodies.instanceColor) inst.pedBodies.instanceColor.needsUpdate = true;
+
+        // Sync uniformed Delhi Police officers (shared khaki mesh + unique procedural faces)
+        const offState = manager.get_police_officers_state();
+        const policeOfficersCount = offState.length / 7;
+        for (let i = 0; i < offState.length; i += 7) {
+          const ox = offState[i], oy = offState[i + 1], oz = offState[i + 2];
+          const oYaw = offState[i + 3], oPhase = offState[i + 4];
+          const officerId = Math.round(offState[i + 5]);
+          const chasing = offState[i + 6] > 0.5;
+          let rig = policeOfficerRigs.get(officerId);
+          if (!rig) {
+            rig = createPoliceOfficerRig(officerId);
+            scene.add(rig.root);
+            policeOfficerRigs.set(officerId, rig);
+          }
+          const dSq = (ox - px) * (ox - px) + (oz - pz) * (oz - pz);
+          const visible = dSq < CHAR_CULL_DIST_SQ || chasing;
+          rig.root.visible = visible;
+          if (visible) {
+            rig.root.position.set(ox, oy, oz);
+            rig.root.rotation.y = oYaw;
+            animateCharacterRig(rig, chasing ? 6.0 : 1.1, oPhase, chasing);
+          }
+        }
+
+        // Sync white-and-blue Delhi Police PCR patrol cars with flashing red/blue bloom beacons
+        const pcrState = manager.get_police_cars_state();
+        const pcrCount = pcrState.length / 6;
+        while (policeCarRigs.length < pcrCount) {
+          const pcr = createPoliceCarRig();
+          scene.add(pcr.root);
+          policeCarRigs.push(pcr);
+        }
+        const sirenFlip = Math.floor(elapsed * 7.5) % 2 === 0;
+        for (let i = 0; i < pcrCount; i++) {
+          const base = i * 6;
+          const cx = pcrState[base], cy = pcrState[base + 1], cz = pcrState[base + 2];
+          const cYaw = pcrState[base + 3], sirenOn = pcrState[base + 4] > 0.5, braking = pcrState[base + 5] > 0.5;
+          const rig = policeCarRigs[i];
+          rig.root.position.set(cx, cy, cz);
+          rig.root.rotation.y = cYaw;
+          rig.tailLightMat.emissiveIntensity = braking ? 4.4 : 1.6;
+          if (sirenOn) {
+            // Alternating high-intensity emissive beacons trigger UnrealBloomPass!
+            rig.redBeaconMat.emissiveIntensity = sirenFlip ? 5.2 : 0.35;
+            rig.blueBeaconMat.emissiveIntensity = sirenFlip ? 0.35 : 5.2;
+          } else {
+            // Subtle idle patrol glint so PCRs are clearly identifiable at night & golden hour
+            rig.redBeaconMat.emissiveIntensity = 0.85;
+            rig.blueBeaconMat.emissiveIntensity = 0.85;
+          }
+        }
+
+        // Read GTA Wanted Star state
+        const wState = manager.get_wanted_state();
+        const wantedStars = Math.round(wState[0] ?? 0);
+        const bustedFlash = wState[3] ?? 0;
+        const lastFine = Math.round(wState[4] ?? 0);
 
         // Sync mission checkpoint beacon
         const m = manager.get_mission_state();
@@ -1179,6 +1245,7 @@ export default function WorldCanvas() {
         miniMapRef.current.camYaw = camYaw;
         miniMapRef.current.vehicles = vState;
         miniMapRef.current.aiCars = aiState;
+        miniMapRef.current.policeCars = pcrState;
         miniMapRef.current.missionX = mx;
         miniMapRef.current.missionZ = mz;
 
@@ -1213,6 +1280,12 @@ export default function WorldCanvas() {
             canEnter: !inVehicle && nearestVehDist >= 0 && nearestVehDist < 6.5,
             speedKmh: Math.round(pSpeed * 3.6),
             cash: mCash,
+            wantedStars,
+            bustedFlash,
+            lastFine,
+            policeCarsCount: pcrCount,
+            policeOfficersCount,
+            pedCount,
             missionName: mName,
             missionDist: Math.round(Math.hypot(mx - px, mz - pz)),
             missionTime: mElapsed,
@@ -1290,8 +1363,11 @@ export default function WorldCanvas() {
       Object.values(geos).forEach((g) => g.dispose());
       playerRig.dispose();
       vehicleRigs.forEach((r) => r.dispose());
+      civilianRigs.forEach((r) => r.dispose());
+      policeOfficerRigs.forEach((r) => r.dispose());
+      policeCarRigs.forEach((r) => r.dispose());
       beaconGeo.dispose(); beaconMat.dispose(); ringGeo.dispose(); ringMat.dispose();
-      aiCarMat.dispose(); aiTailMat.dispose(); pedBodyMat.dispose(); pedHeadMat.dispose();
+      aiCarMat.dispose(); aiTailMat.dispose();
       borderTemplate.geometry.dispose(); (borderTemplate.material as THREE.Material).dispose();
       lightConeMat.dispose(); shaftGeo.dispose(); shaftMat.dispose(); skyGeo.dispose(); skyMat.dispose();
       materialSet.dispose(); renderTarget.dispose(); composer.dispose();
@@ -1311,6 +1387,10 @@ export default function WorldCanvas() {
         data-center-chunk={`${hud.cx},${hud.cz}`}
         data-in-vehicle={hud.inVehicle ? "1" : "0"}
         data-scene-draws={hud.drawCalls}
+        data-wanted-stars={hud.wantedStars}
+        data-pedestrians={hud.pedCount}
+        data-police-cars={hud.policeCarsCount}
+        data-police-officers={hud.policeOfficersCount}
         aria-label="Playable 3D Delhi University North Campus GTA open world"
       />
 
@@ -1376,9 +1456,20 @@ export default function WorldCanvas() {
             </button>
           </div>
 
-          {/* GTA Cash, Mission & Speedometer */}
+          {/* GTA Cash, Wanted Stars, Mission & Speedometer */}
           <div className="gta-status">
             <div className="cash-badge" id="hud-cash">₹{hud.cash.toLocaleString("en-IN")}</div>
+            <div
+              className={`wanted-stars${hud.wantedStars > 0 ? " is-flashing" : ""}`}
+              id="hud-wanted"
+              aria-label={`Wanted level ${hud.wantedStars} of 5`}
+            >
+              {[1, 2, 3, 4, 5].map((star) => (
+                <span key={star} className={`wanted-star${star <= hud.wantedStars ? " is-active" : ""}`}>
+                  ★
+                </span>
+              ))}
+            </div>
             <div className="mission-card" id="hud-mission">
               <span className="mission-label">Delivery #{hud.missionsDone + 1}</span>
               <span className="mission-target">{hud.missionName}</span>
@@ -1386,6 +1477,13 @@ export default function WorldCanvas() {
             </div>
             {hud.inVehicle && <div className="speedo-badge" id="hud-speed">{hud.speedKmh} km/h</div>}
           </div>
+
+          {hud.bustedFlash > 0 && (
+            <div className="busted-toast" id="hud-busted">
+              <span className="busted-title">Busted</span>
+              <span className="busted-sub">Delhi Police Challan · -₹{hud.lastFine}</span>
+            </div>
+          )}
 
           {hud.lastPayout > 0 && (
             <div className="payout-toast" id="hud-payout">

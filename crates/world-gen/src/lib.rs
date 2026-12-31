@@ -231,6 +231,18 @@ impl WasmChunkManager {
         self.sim.pedestrians_state()
     }
 
+    pub fn get_police_cars_state(&self) -> Vec<f32> {
+        self.sim.police_cars_state()
+    }
+
+    pub fn get_police_officers_state(&self) -> Vec<f32> {
+        self.sim.police_officers_state()
+    }
+
+    pub fn get_wanted_state(&self) -> Vec<f32> {
+        self.sim.wanted_state()
+    }
+
     pub fn get_mission_state(&self) -> MissionSnapshot {
         let m = self.sim.current_mission();
         MissionSnapshot {

@@ -8,6 +8,7 @@ export interface MiniMapSnapshot {
   camYaw: number;
   vehicles: Float32Array | null;
   aiCars: Float32Array | null;
+  policeCars: Float32Array | null;
   missionX: number;
   missionZ: number;
 }
@@ -107,6 +108,29 @@ export default function MiniMap({ dataRef }: MiniMapProps) {
           ctx.fill();
           ctx.lineWidth = 1.6;
           ctx.strokeStyle = "#111";
+          ctx.stroke();
+        }
+      }
+
+      // Delhi Police PCR patrol cars (flashing red/blue when siren active!)
+      if (s.policeCars) {
+        const flashRed = Math.floor(performance.now() / 180) % 2 === 0;
+        for (let i = 0; i < s.policeCars.length; i += 6) {
+          const cx = s.policeCars[i];
+          const cz = s.policeCars[i + 2];
+          const sirenOn = s.policeCars[i + 4] > 0.5;
+          if (sirenOn) {
+            ctx.beginPath();
+            ctx.arc(cx, cz, 8.8, 0, Math.PI * 2);
+            ctx.fillStyle = flashRed ? "rgba(255, 59, 48, 0.42)" : "rgba(59, 130, 246, 0.42)";
+            ctx.fill();
+          }
+          ctx.beginPath();
+          ctx.arc(cx, cz, sirenOn ? 5.6 : 4.2, 0, Math.PI * 2);
+          ctx.fillStyle = sirenOn ? (flashRed ? "#ff3b30" : "#3b82f6") : "#2563eb";
+          ctx.fill();
+          ctx.lineWidth = 1.5;
+          ctx.strokeStyle = "#ffffff";
           ctx.stroke();
         }
       }

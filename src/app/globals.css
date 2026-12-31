@@ -555,6 +555,82 @@ body {
   box-shadow: var(--shadow);
 }
 
+/* GTA Wanted Stars & Busted Toast */
+.wanted-stars {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-strong);
+  border: 1px solid rgba(255, 86, 70, 0.45);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.wanted-stars.is-flashing {
+  animation: wantedPulse 0.65s ease-in-out infinite alternate;
+}
+
+@keyframes wantedPulse {
+  from {
+    border-color: rgba(255, 59, 48, 0.95);
+    box-shadow: 0 0 14px rgba(255, 59, 48, 0.45);
+  }
+  to {
+    border-color: rgba(59, 130, 246, 0.95);
+    box-shadow: 0 0 14px rgba(59, 130, 246, 0.45);
+  }
+}
+
+.wanted-star {
+  font-size: 16px;
+  line-height: 1;
+  color: rgba(255, 255, 255, 0.18);
+  transition: color 0.15s ease, text-shadow 0.15s ease;
+}
+
+.wanted-star.is-active {
+  color: #ffd35c;
+  text-shadow: 0 0 8px rgba(255, 196, 56, 0.85);
+}
+
+.busted-toast {
+  position: absolute;
+  top: 42%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 22;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 14px 30px;
+  border-radius: var(--radius-md);
+  background: rgba(26, 12, 16, 0.92);
+  border: 2px solid rgba(255, 76, 66, 0.85);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  pointer-events: none;
+}
+
+.busted-title {
+  font-size: 28px;
+  font-weight: 800;
+  letter-spacing: 0.18em;
+  color: #ff5648;
+  text-transform: uppercase;
+}
+
+.busted-sub {
+  font-family: var(--font-mono), monospace;
+  font-size: 13px;
+  font-weight: 600;
+  color: #f7f3ec;
+}
+
 /* Semi-transparent Mobile Touch Controls */
 .touch-layer {
   position: absolute;
