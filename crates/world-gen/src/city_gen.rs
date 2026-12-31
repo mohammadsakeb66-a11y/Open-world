@@ -4,47 +4,75 @@ use crate::rng::Rng;
 /// World chunk dimension in meters (200m x 200m).
 pub const CHUNK_SIZE: f32 = 200.0;
 
-/// Half-width of perimeter arterial roads placed along each chunk boundary.
-/// Two neighboring chunks meet seamlessly to form a full 14.0m avenue.
+/// Half-width of perimeter arterial roads placed along each chunk boundary (14m avenue across seams).
 pub const OUTER_HALF_ROAD: f32 = 7.0;
 
-/// Half-width of the internal cross-street bisecting each chunk at x = 100 and z = 100 (10.0m wide).
+/// Half-width of the internal cross-street bisecting each chunk at x = 100 and z = 100 (10m wide).
 pub const INNER_HALF_ROAD: f32 = 5.0;
 
-/// Width of raised footpaths/sidewalks bordering the outer arterial avenues.
 pub const OUTER_SIDEWALK: f32 = 3.5;
-
-/// Width of raised footpaths/sidewalks bordering the internal cross-streets.
 pub const INNER_SIDEWALK: f32 = 3.0;
 
-/// Elevation of roads, markings, and raised footpaths (chosen to prevent any z-fighting).
 const ROAD_Y: f32 = 0.0;
-const MARKING_Y: f32 = 0.028;
+const MARKING_Y: f32 = 0.03;
 const CURB_Y: f32 = 0.18;
 const PLOT_Y: f32 = 0.18;
 
-/// Flat stride for tree instances: `[lx, y, lz, scale, rot_y, tint_seed]`.
-pub const TREE_INSTANCE_STRIDE: usize = 6;
-/// Flat stride for streetlight instances: `[lx, y, lz, dir_x, dir_z]`.
-pub const STREETLIGHT_INSTANCE_STRIDE: usize = 5;
+// Instance buffer strides exported to JS/Three.js
+pub const TREE_STRIDE: usize = 6;        // [lx, y, lz, scale, rot_y, tint]
+pub const STREETLIGHT_STRIDE: usize = 5; // [lx, y, lz, dir_x, dir_z]
+pub const AUTO_STRIDE: usize = 5;        // [lx, y, lz, rot_y, tint]
+pub const BIKE_STRIDE: usize = 5;        // [lx, y, lz, rot_y, tint]
+pub const CART_STRIDE: usize = 5;        // [lx, y, lz, rot_y, tint]
+pub const POLE_STRIDE: usize = 5;        // [lx, y, lz, dir_x, dir_z]
+pub const TANK_STRIDE: usize = 4;        // [lx, y, lz, scale]
+pub const BARRIER_STRIDE: usize = 5;     // [lx, y, lz, rot_y, kind]
+pub const STALL_STRIDE: usize = 5;       // [lx, y, lz, rot_y, tint]
+pub const BUSSTOP_STRIDE: usize = 4;     // [lx, y, lz, rot_y]
+pub const ROCK_STRIDE: usize = 5;        // [lx, y, lz, scale, rot_y]
+pub const AC_STRIDE: usize = 5;          // [lx, y, lz, rot_y, scale]
+pub const POSTER_STRIDE: usize = 5;      // [lx, y, lz, rot_y, atlas_idx]
+pub const METRO_LIGHT_STRIDE: usize = 5; // [lx, y, lz, rot_y, length]
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DistrictType {
-    CampusQuad,
-    CivicMidrise,
-    ResidentialVillage,
-    CampusPark,
+    /// St. Stephen's / Hindu / Miranda House inspired red-brick colonial colleges, clock tower, cricket ground, boundary walls & entrance gates.
+    NorthCampusHeritage,
+    /// Dense 3-4 story flat-roofed Kamla Nagar apartments, balconies, water tanks, AC units, tin awnings, shuttered shops & neon Hindi/English signboards.
+    KamlaNagarMarket,
+    /// Elevated concrete Delhi Metro viaduct with Y-pillars, tracks, full Vishwavidyalaya station, roundabouts, flyover ramps & divider railings.
+    VishwavidyalayaMetro,
+    /// Lush rocky Kamla Nehru Ridge forest trails with ruins/Flagstaff Tower on one side & bustling Sabzi Mandi open-air market on the other.
+    RidgeAndSabziMandi,
 }
 
 impl DistrictType {
     pub fn as_str(&self) -> &'static str {
         match self {
-            DistrictType::CampusQuad => "Campus Quad",
-            DistrictType::CivicMidrise => "Civic District",
-            DistrictType::ResidentialVillage => "University Village",
-            DistrictType::CampusPark => "Central Green",
+            DistrictType::NorthCampusHeritage => "North Campus Heritage",
+            DistrictType::KamlaNagarMarket => "Kamla Nagar Market",
+            DistrictType::VishwavidyalayaMetro => "Vishwavidyalaya Metro",
+            DistrictType::RidgeAndSabziMandi => "Ridge & Sabzi Mandi",
         }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ChunkProps {
+    pub trees: Vec<f32>,
+    pub streetlights: Vec<f32>,
+    pub autos: Vec<f32>,
+    pub bikes: Vec<f32>,
+    pub carts: Vec<f32>,
+    pub poles: Vec<f32>,
+    pub tanks: Vec<f32>,
+    pub barriers: Vec<f32>,
+    pub stalls: Vec<f32>,
+    pub bus_stops: Vec<f32>,
+    pub rocks: Vec<f32>,
+    pub ac_units: Vec<f32>,
+    pub posters: Vec<f32>,
+    pub metro_lights: Vec<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -53,52 +81,66 @@ pub struct ChunkData {
     pub cz: i32,
     pub district: DistrictType,
     pub meshes: ChunkMeshSet,
-    /// Flat array `[lx, y, lz, scale, rot_y, tint_seed, ...]` for global `THREE.InstancedMesh` rendering.
-    pub tree_instances: Vec<f32>,
-    /// Flat array `[lx, y, lz, dir_x, dir_z, ...]` for global `THREE.InstancedMesh` rendering.
-    pub streetlight_instances: Vec<f32>,
+    pub props: ChunkProps,
     pub building_count: u32,
     pub tree_count: u32,
     pub streetlight_count: u32,
 }
 
-/// Deterministic world-space district selection so neighborhoods cluster naturally across chunk borders.
+/// Returns true for every chunk row carrying the continuous East-West Delhi Metro viaduct.
+#[inline]
+fn is_metro_corridor(cz: i32) -> bool {
+    cz.rem_euclid(4) == 3 // includes cz = -1 right next to origin!
+}
+
+/// Guarantee all 4 iconic Delhi zones cluster right around (0, 0) for instant exploration,
+/// then smoothly repeat across the infinite world.
 fn pick_district(world_seed: u64, cx: i32, cz: i32) -> DistrictType {
+    if is_metro_corridor(cz) {
+        return DistrictType::VishwavidyalayaMetro;
+    }
     if cx == 0 && cz == 0 {
-        return DistrictType::CampusQuad;
+        return DistrictType::NorthCampusHeritage;
+    }
+    if cx == 1 && cz == 0 {
+        return DistrictType::KamlaNagarMarket;
+    }
+    if cx == -1 && cz == 0 {
+        return DistrictType::RidgeAndSabziMandi;
     }
 
-    let fx = cx as f32 * 0.48 + (world_seed as f32 * 0.001).sin() * 2.0;
-    let fz = cz as f32 * 0.48 + (world_seed as f32 * 0.001).cos() * 2.0;
-    let macro_val = (fx.sin() * fz.cos() + (fx * 0.63 + fz * 0.81).sin()) * 0.5;
-
+    let fx = cx as f32 * 0.52 + (world_seed as f32 * 0.001).sin() * 1.6;
+    let fz = cz as f32 * 0.52 + (world_seed as f32 * 0.001).cos() * 1.6;
+    let signal = (fx.sin() * fz.cos() + (fx * 0.7 - fz * 0.6).cos()) * 0.5;
     let mut rng = Rng::from_chunk(world_seed, cx, cz, 0xD157_41C7);
-    let v = macro_val + rng.range_f32(-0.22, 0.22);
+    let v = signal + rng.range_f32(-0.18, 0.18);
 
-    if v > 0.42 {
-        DistrictType::CivicMidrise
-    } else if v > -0.05 {
-        DistrictType::CampusQuad
-    } else if v > -0.52 {
-        DistrictType::ResidentialVillage
+    if v > 0.25 {
+        DistrictType::KamlaNagarMarket
+    } else if v > -0.22 {
+        DistrictType::NorthCampusHeritage
     } else {
-        DistrictType::CampusPark
+        DistrictType::RidgeAndSabziMandi
     }
 }
 
-/// Generate a seamless 200m x 200m chunk with UV-mapped PBR material groups
-/// plus separate instance arrays for trees and streetlights.
 pub fn generate_chunk(world_seed: u64, cx: i32, cz: i32) -> ChunkData {
     let district = pick_district(world_seed, cx, cz);
     let mut meshes = ChunkMeshSet::new();
-    let mut tree_instances: Vec<f32> = Vec::with_capacity(64 * TREE_INSTANCE_STRIDE);
-    let mut streetlight_instances: Vec<f32> = Vec::with_capacity(24 * STREETLIGHT_INSTANCE_STRIDE);
+    let mut props = ChunkProps::default();
+    let mut rng = Rng::from_chunk(world_seed, cx, cz, 0xDE14_0001);
 
     let mut building_count = 0u32;
-    let mut tree_count = 0u32;
 
-    build_roads_and_intersections(&mut meshes);
-    let streetlight_count = collect_streetlights(&mut streetlight_instances);
+    build_roads_and_intersections(&mut meshes, district == DistrictType::VishwavidyalayaMetro);
+    let streetlight_count = collect_streetlights_and_poles(&mut props, &mut rng, district);
+    populate_curb_clutter(&mut props, &mut rng, district);
+
+    // Build continuous elevated Delhi Metro viaduct along z = 100 across every metro corridor chunk
+    if district == DistrictType::VishwavidyalayaMetro {
+        let has_station = cx.rem_euclid(2) == 0; // (0, -1) gets the signature Vishwavidyalaya Metro Station!
+        build_metro_corridor(&mut meshes, &mut props, has_station, cx == 0 && cz == -1);
+    }
 
     let blocks: [(f32, f32, f32, f32, bool, bool); 4] = [
         (OUTER_HALF_ROAD, OUTER_HALF_ROAD, 100.0 - INNER_HALF_ROAD, 100.0 - INNER_HALF_ROAD, true, true),
@@ -108,7 +150,7 @@ pub fn generate_chunk(world_seed: u64, cx: i32, cz: i32) -> ChunkData {
     ];
 
     for (bi, &(bx0, bz0, bx1, bz1, outer_west, outer_north)) in blocks.iter().enumerate() {
-        let mut block_rng = Rng::from_chunk(world_seed, cx, cz, 0xB10C_0000 + bi as u64);
+        let mut brng = Rng::from_chunk(world_seed, cx, cz, 0xB10C_0000 + bi as u64);
 
         let sw_west = if outer_west { OUTER_SIDEWALK } else { INNER_SIDEWALK };
         let sw_east = if outer_west { INNER_SIDEWALK } else { OUTER_SIDEWALK };
@@ -122,101 +164,39 @@ pub fn generate_chunk(world_seed: u64, cx: i32, cz: i32) -> ChunkData {
 
         build_footpath_ring(&mut meshes, bx0, bz0, bx1, bz1, px0, pz0, px1, pz1);
 
-        let block_kind = match district {
-            DistrictType::CampusQuad => {
-                if bi == 0 && (cx + cz).rem_euclid(3) == 0 && (cx != 0 || cz != 0) {
-                    DistrictType::CampusPark
+        let b = match district {
+            DistrictType::NorthCampusHeritage => {
+                build_north_campus_block(&mut meshes, &mut props, &mut brng, px0, pz0, px1, pz1, cx == 0 && cz == 0, bi)
+            }
+            DistrictType::KamlaNagarMarket => {
+                build_kamla_nagar_block(&mut meshes, &mut props, &mut brng, px0, pz0, px1, pz1, bi)
+            }
+            DistrictType::VishwavidyalayaMetro => {
+                build_metro_side_block(&mut meshes, &mut props, &mut brng, px0, pz0, px1, pz1, bi)
+            }
+            DistrictType::RidgeAndSabziMandi => {
+                if bi == 0 || bi == 2 {
+                    build_kamla_nehru_ridge_block(&mut meshes, &mut props, &mut brng, px0, pz0, px1, pz1, bi == 0)
                 } else {
-                    DistrictType::CampusQuad
+                    build_sabzi_mandi_block(&mut meshes, &mut props, &mut brng, px0, pz0, px1, pz1)
                 }
             }
-            DistrictType::CivicMidrise => {
-                if block_rng.chance(0.18) {
-                    DistrictType::CampusPark
-                } else {
-                    DistrictType::CivicMidrise
-                }
-            }
-            DistrictType::ResidentialVillage => {
-                if block_rng.chance(0.22) {
-                    DistrictType::CampusPark
-                } else {
-                    DistrictType::ResidentialVillage
-                }
-            }
-            DistrictType::CampusPark => {
-                if bi == 2 && block_rng.chance(0.55) {
-                    DistrictType::CampusQuad
-                } else {
-                    DistrictType::CampusPark
-                }
-            }
-        };
-
-        let (b, t) = match block_kind {
-            DistrictType::CampusQuad => build_campus_quad_block(
-                &mut meshes,
-                &mut tree_instances,
-                &mut block_rng,
-                px0,
-                pz0,
-                px1,
-                pz1,
-                cx == 0 && cz == 0 && bi == 0,
-            ),
-            DistrictType::CivicMidrise => build_civic_midrise_block(
-                &mut meshes,
-                &mut tree_instances,
-                &mut block_rng,
-                px0,
-                pz0,
-                px1,
-                pz1,
-            ),
-            DistrictType::ResidentialVillage => build_residential_block(
-                &mut meshes,
-                &mut tree_instances,
-                &mut block_rng,
-                px0,
-                pz0,
-                px1,
-                pz1,
-            ),
-            DistrictType::CampusPark => build_park_block(
-                &mut meshes,
-                &mut tree_instances,
-                &mut block_rng,
-                px0,
-                pz0,
-                px1,
-                pz1,
-            ),
         };
 
         building_count += b;
-        tree_count += t;
 
-        // Corner avenue tree accent on footpath plaza
-        if block_rng.chance(0.68) {
-            push_tree(
-                &mut tree_instances,
-                bx0 + sw_west * 0.52,
-                CURB_Y,
-                bz0 + sw_north * 0.52,
-                block_rng.range_f32(0.82, 1.05),
-                &mut block_rng,
-            );
-            tree_count += 1;
-        }
+        // Dense Delhi streetlife right on footpaths (chai tapris, momo carts, neem trees, posters)
+        populate_sidewalk_life(&mut props, &mut brng, bx0, bz0, bx1, bz1, px0, pz0, px1, pz1, district);
     }
+
+    let tree_count = (props.trees.len() / TREE_STRIDE) as u32;
 
     ChunkData {
         cx,
         cz,
         district,
         meshes,
-        tree_instances,
-        streetlight_instances,
+        props,
         building_count,
         tree_count,
         streetlight_count,
@@ -224,38 +204,134 @@ pub fn generate_chunk(world_seed: u64, cx: i32, cz: i32) -> ChunkData {
 }
 
 #[inline]
-fn push_tree(instances: &mut Vec<f32>, x: f32, y: f32, z: f32, scale: f32, rng: &mut Rng) {
-    let rot_y = rng.range_f32(0.0, std::f32::consts::TAU);
-    let tint_seed = rng.next_f32();
-    instances.extend_from_slice(&[x, y, z, scale, rot_y, tint_seed]);
+fn push_tree(p: &mut ChunkProps, x: f32, y: f32, z: f32, scale: f32, rng: &mut Rng) {
+    p.trees.extend_from_slice(&[x, y, z, scale, rng.range_f32(0.0, std::f32::consts::TAU), rng.next_f32()]);
 }
 
-fn collect_streetlights(out: &mut Vec<f32>) -> u32 {
-    let positions_along = [28.0, 60.0, 88.0, 112.0, 140.0, 172.0];
+fn collect_streetlights_and_poles(p: &mut ChunkProps, rng: &mut Rng, district: DistrictType) -> u32 {
+    let positions = [26.0, 56.0, 84.0, 116.0, 144.0, 174.0];
     let outer_edge = OUTER_HALF_ROAD + 0.90;
     let far_outer = CHUNK_SIZE - OUTER_HALF_ROAD - 0.90;
     let mut count = 0u32;
 
-    for &p in &positions_along {
-        // West arterial footpath (arm reaches -X over road)
-        out.extend_from_slice(&[outer_edge, CURB_Y, p, -1.0, 0.0]);
-        // East arterial footpath (arm reaches +X over road)
-        out.extend_from_slice(&[far_outer, CURB_Y, p, 1.0, 0.0]);
-        // North arterial footpath (arm reaches -Z over road)
-        out.extend_from_slice(&[p, CURB_Y, outer_edge, 0.0, -1.0]);
-        // South arterial footpath (arm reaches +Z over road)
-        out.extend_from_slice(&[p, CURB_Y, far_outer, 0.0, 1.0]);
+    for (i, &pos) in positions.iter().enumerate() {
+        p.streetlights.extend_from_slice(&[outer_edge, CURB_Y, pos, -1.0, 0.0]);
+        p.streetlights.extend_from_slice(&[far_outer, CURB_Y, pos, 1.0, 0.0]);
+        p.streetlights.extend_from_slice(&[pos, CURB_Y, outer_edge, 0.0, -1.0]);
+        p.streetlights.extend_from_slice(&[pos, CURB_Y, far_outer, 0.0, 1.0]);
         count += 4;
+
+        // Concrete Delhi utility poles with sagging overhead cables along markets & heritage lanes
+        if district != DistrictType::VishwavidyalayaMetro && i % 2 == 0 {
+            p.poles.extend_from_slice(&[outer_edge + 1.8, CURB_Y, pos + 4.0, -1.0, 0.0]);
+            p.poles.extend_from_slice(&[far_outer - 1.8, CURB_Y, pos + 4.0, 1.0, 0.0]);
+        }
     }
 
+    // Add DTC bus stop shelters along arterial avenues
+    p.bus_stops.extend_from_slice(&[outer_edge + 1.4, CURB_Y, 44.0, 0.0]);
+    p.bus_stops.extend_from_slice(&[far_outer - 1.4, CURB_Y, 156.0, std::f32::consts::PI]);
+    if rng.chance(0.75) {
+        p.bus_stops.extend_from_slice(&[136.0, CURB_Y, outer_edge + 1.4, std::f32::consts::FRAC_PI_2]);
+    }
     count
 }
 
-fn build_roads_and_intersections(meshes: &mut ChunkMeshSet) {
+fn populate_curb_clutter(p: &mut ChunkProps, rng: &mut Rng, district: DistrictType) {
+    let lane_spots = [22.0, 38.0, 52.0, 68.0, 79.0, 122.0, 138.0, 152.0, 166.0, 180.0];
+    let density = match district {
+        DistrictType::KamlaNagarMarket => 0.85,
+        DistrictType::VishwavidyalayaMetro => 0.72,
+        DistrictType::RidgeAndSabziMandi => 0.65,
+        DistrictType::NorthCampusHeritage => 0.55,
+    };
+
+    for &s in &lane_spots {
+        // Parked yellow-green Delhi auto-rickshaws & motorcycles hugging outer curbs
+        if rng.chance(density * 0.45) {
+            p.autos.extend_from_slice(&[OUTER_HALF_ROAD - 1.65, ROAD_Y, s, rng.range_f32(-0.08, 0.08), rng.next_f32()]);
+        }
+        if rng.chance(density * 0.40) {
+            p.autos.extend_from_slice(&[CHUNK_SIZE - OUTER_HALF_ROAD + 1.65, ROAD_Y, s, std::f32::consts::PI + rng.range_f32(-0.08, 0.08), rng.next_f32()]);
+        }
+        if rng.chance(density * 0.62) {
+            p.bikes.extend_from_slice(&[OUTER_HALF_ROAD + 0.55, CURB_Y, s + rng.range_f32(-2.0, 2.0), rng.range_f32(1.2, 1.8), rng.next_f32()]);
+        }
+        if rng.chance(density * 0.58) {
+            p.bikes.extend_from_slice(&[s + rng.range_f32(-2.0, 2.0), CURB_Y, OUTER_HALF_ROAD + 0.60, rng.range_f32(-0.3, 0.3), rng.next_f32()]);
+        }
+        // Concrete Jersey barriers & dustbins
+        if district == DistrictType::VishwavidyalayaMetro && rng.chance(0.70) {
+            p.barriers.extend_from_slice(&[s, ROAD_Y, 94.8, std::f32::consts::FRAC_PI_2, 0.0]);
+            p.barriers.extend_from_slice(&[s, ROAD_Y, 105.2, std::f32::consts::FRAC_PI_2, 0.0]);
+        } else if rng.chance(0.28) {
+            p.barriers.extend_from_slice(&[s, CURB_Y, OUTER_HALF_ROAD + 0.72, 0.0, 1.0]); // dustbin
+        }
+    }
+
+    // Internal cross-street market congestion
+    if district == DistrictType::KamlaNagarMarket || district == DistrictType::RidgeAndSabziMandi {
+        for &s in &[24.0, 42.0, 62.0, 78.0, 124.0, 146.0, 170.0] {
+            if rng.chance(0.55) {
+                p.bikes.extend_from_slice(&[95.0 + 0.65, CURB_Y, s, 1.45, rng.next_f32()]);
+            }
+            if rng.chance(0.45) {
+                p.autos.extend_from_slice(&[105.0 - 1.55, ROAD_Y, s, 0.0, rng.next_f32()]);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn populate_sidewalk_life(
+    p: &mut ChunkProps,
+    rng: &mut Rng,
+    bx0: f32,
+    bz0: f32,
+    bx1: f32,
+    bz1: f32,
+    px0: f32,
+    pz0: f32,
+    px1: f32,
+    pz1: f32,
+    district: DistrictType,
+) {
+    // Chai tapris & momo street-food carts on bustling footpaths
+    let cart_chance = match district {
+        DistrictType::KamlaNagarMarket => 0.85,
+        DistrictType::RidgeAndSabziMandi => 0.75,
+        DistrictType::VishwavidyalayaMetro => 0.70,
+        DistrictType::NorthCampusHeritage => 0.60,
+    };
+
+    if rng.chance(cart_chance) {
+        let cx = rng.range_f32(px0 + 8.0, px1 - 8.0);
+        p.carts.extend_from_slice(&[cx, CURB_Y, bz0 + 1.85, 0.0, rng.next_f32()]);
+    }
+    if rng.chance(cart_chance * 0.75) {
+        let cz = rng.range_f32(pz0 + 8.0, pz1 - 8.0);
+        p.carts.extend_from_slice(&[bx1 - 1.85, CURB_Y, cz, std::f32::consts::FRAC_PI_2, rng.next_f32()]);
+    }
+    // Weathered street posters / DU election graffiti decals on corners
+    if rng.chance(0.75) {
+        p.posters.extend_from_slice(&[px0 + 5.0, CURB_Y + 1.05, pz0 - 0.12, 0.0, (rng.next_f32() * 4.0).floor()]);
+    }
+    // Roadside dustbins & bollards
+    p.barriers.extend_from_slice(&[bx0 + 2.0, CURB_Y, bz1 - 2.0, 0.0, 1.0]);
+    if rng.chance(0.65) {
+        push_tree(p, bx0 + (px0 - bx0) * 0.52, CURB_Y, bz0 + (pz0 - bz0) * 0.52, rng.range_f32(0.85, 1.1), rng);
+    }
+    if district == DistrictType::KamlaNagarMarket && rng.chance(0.60) {
+        let cx = rng.range_f32(px0 + 10.0, px1 - 10.0);
+        p.carts.extend_from_slice(&[cx, CURB_Y, bz1 - 1.85, std::f32::consts::PI, rng.next_f32()]);
+    }
+}
+
+fn build_roads_and_intersections(meshes: &mut ChunkMeshSet, is_metro: bool) {
     let road_tint = hex_rgb(0xFFFFFF);
-    let intersection_tint = hex_rgb(0xEAECEE);
+    let intersection_tint = hex_rgb(0xECEEF0);
     let lane_white = hex_rgb(0xF0F2F5);
-    let center_amber = hex_rgb(0xE8B44A);
+    let center_amber = hex_rgb(0xEAA83E);
 
     let xs = [
         0.0,
@@ -274,12 +350,7 @@ fn build_roads_and_intersections(meshes: &mut ChunkMeshSet) {
             if !x_is_road && !z_is_road {
                 continue;
             }
-            let tint = if x_is_road && z_is_road {
-                intersection_tint
-            } else {
-                road_tint
-            };
-            // 12m world-space repeat keeps asphalt grain crisp without repetition banding
+            let tint = if x_is_road && z_is_road { intersection_tint } else { road_tint };
             meshes.add_rect_xz(MaterialId::Asphalt, xs[ix], zs[iz], xs[ix + 1], zs[iz + 1], ROAD_Y, 12.0, tint);
         }
     }
@@ -293,13 +364,11 @@ fn build_roads_and_intersections(meshes: &mut ChunkMeshSet) {
 
     for &(s0, s1) in &seg_spans {
         let len_uv = (s1 - s0) / 8.0;
-        // Double-amber avenue centerline (paired across chunk borders with zero z-fighting)
         meshes.add_rect_xz_uv(MaterialId::RoadMarkings, seam_off, s0, seam_off + stripe_w, s1, MARKING_Y, 0.0, 0.0, 1.0, len_uv, center_amber);
         meshes.add_rect_xz_uv(MaterialId::RoadMarkings, CHUNK_SIZE - seam_off - stripe_w, s0, CHUNK_SIZE - seam_off, s1, MARKING_Y, 0.0, 0.0, 1.0, len_uv, center_amber);
         meshes.add_rect_xz_uv(MaterialId::RoadMarkings, s0, seam_off, s1, seam_off + stripe_w, MARKING_Y, 0.0, 0.0, len_uv, 1.0, center_amber);
         meshes.add_rect_xz_uv(MaterialId::RoadMarkings, s0, CHUNK_SIZE - seam_off - stripe_w, s1, CHUNK_SIZE - seam_off, MARKING_Y, 0.0, 0.0, len_uv, 1.0, center_amber);
 
-        // Subtle dashed white lane dividers on internal cross-streets
         let dash_len = 3.8;
         let dash_gap = 4.2;
         let mut p = s0 + 1.0;
@@ -310,30 +379,21 @@ fn build_roads_and_intersections(meshes: &mut ChunkMeshSet) {
         }
     }
 
-    // Zebra crosswalks at central 4-way intersection
+    // Zebra crosswalks
     add_crosswalk_x(meshes, 95.8, 104.2, 92.2, 94.8, lane_white);
     add_crosswalk_x(meshes, 95.8, 104.2, 105.2, 107.8, lane_white);
     add_crosswalk_z(meshes, 92.2, 94.8, 95.8, 104.2, lane_white);
     add_crosswalk_z(meshes, 105.2, 107.8, 95.8, 104.2, lane_white);
 
-    // Mid-border crosswalks
     add_crosswalk_x(meshes, 95.8, 104.2, OUTER_HALF_ROAD + 0.5, OUTER_HALF_ROAD + 3.0, lane_white);
     add_crosswalk_x(meshes, 95.8, 104.2, CHUNK_SIZE - OUTER_HALF_ROAD - 3.0, CHUNK_SIZE - OUTER_HALF_ROAD - 0.5, lane_white);
     add_crosswalk_z(meshes, OUTER_HALF_ROAD + 0.5, OUTER_HALF_ROAD + 3.0, 95.8, 104.2, lane_white);
     add_crosswalk_z(meshes, CHUNK_SIZE - OUTER_HALF_ROAD - 3.0, CHUNK_SIZE - OUTER_HALF_ROAD - 0.5, 95.8, 104.2, lane_white);
 
-    // Outer corner arterial crosswalks
-    for &start_z in &[OUTER_HALF_ROAD + 0.6, CHUNK_SIZE - OUTER_HALF_ROAD - 3.2] {
-        for &ox in &[0.8, 3.0, 5.2] {
-            meshes.add_rect_xz_uv(MaterialId::RoadMarkings, ox, start_z, ox + 1.2, start_z + 2.6, MARKING_Y, 0.0, 0.0, 1.0, 1.0, lane_white);
-            meshes.add_rect_xz_uv(MaterialId::RoadMarkings, CHUNK_SIZE - ox - 1.2, start_z, CHUNK_SIZE - ox, start_z + 2.6, MARKING_Y, 0.0, 0.0, 1.0, 1.0, lane_white);
-        }
-    }
-    for &start_x in &[OUTER_HALF_ROAD + 0.6, CHUNK_SIZE - OUTER_HALF_ROAD - 3.2] {
-        for &oz in &[0.8, 3.0, 5.2] {
-            meshes.add_rect_xz_uv(MaterialId::RoadMarkings, start_x, oz, start_x + 2.6, oz + 1.2, MARKING_Y, 0.0, 0.0, 1.0, 1.0, lane_white);
-            meshes.add_rect_xz_uv(MaterialId::RoadMarkings, start_x, CHUNK_SIZE - oz - 1.2, start_x + 2.6, CHUNK_SIZE - oz, MARKING_Y, 0.0, 0.0, 1.0, 1.0, lane_white);
-        }
+    // Central roundabout island & greenery on Metro highway intersections
+    if is_metro {
+        meshes.add_prism(MaterialId::Sidewalk, MaterialId::Grass, 100.0, ROAD_Y, 100.0, 6.2, 5.9, 0.28, 12, 6.0, hex_rgb(0xD2CEC6), hex_rgb(0xEEF4E8));
+        meshes.add_prism(MaterialId::Sidewalk, MaterialId::Sidewalk, 100.0, ROAD_Y + 0.28, 100.0, 2.0, 1.5, 0.85, 8, 3.0, hex_rgb(0xC2BEB6), hex_rgb(0xE6E2DA));
     }
 }
 
@@ -377,7 +437,7 @@ fn build_footpath_ring(
     meshes.add_rect_xz(MaterialId::Sidewalk, bx0, pz0, px0, pz1, CURB_Y, 6.0, top_tint);
     meshes.add_rect_xz(MaterialId::Sidewalk, px1, pz0, bx1, pz1, CURB_Y, 6.0, top_tint);
 
-    let inv = 1.0 / 4.0;
+    let inv = 0.25;
     let cm = meshes.group_mut(MaterialId::Sidewalk);
     let len_x = (bx1 - bx0) * inv;
     let len_z = (bz1 - bz0) * inv;
@@ -389,342 +449,522 @@ fn build_footpath_ring(
     cm.add_quad_oriented([bx1, CURB_Y, bz1], [bx1, ROAD_Y, bz1], [bx1, ROAD_Y, bz0], [bx1, CURB_Y, bz0], [0.0, h], [0.0, 0.0], [len_z, 0.0], [len_z, h], [1.0, 0.0, 0.0], curb_tint);
 }
 
+// =========================================================================
+// DISTRICT 1: NORTH CAMPUS HERITAGE ZONE (St. Stephen's / Hindu / Miranda)
+// =========================================================================
 #[allow(clippy::too_many_arguments)]
-fn build_campus_quad_block(
+fn build_north_campus_block(
     meshes: &mut ChunkMeshSet,
-    tree_instances: &mut Vec<f32>,
+    props: &mut ChunkProps,
     rng: &mut Rng,
     px0: f32,
     pz0: f32,
     px1: f32,
     pz1: f32,
-    include_clock_tower: bool,
-) -> (u32, u32) {
-    let lawn_tint = hex_rgb(0xEEF4E8);
-    let path_tint = hex_rgb(0xF3EFE6);
-    let roof_palette = [0x6E7885, 0x9C604E, 0x5B6E82, 0x7A6054];
-    let stucco_palette = [0xF5ECDC, 0xECE0CC, 0xE6DED0, 0xF0E6D6];
-    let brick_palette = [0xC9806B, 0xBA7260, 0xD1937C];
+    is_origin: bool,
+    bi: usize,
+) -> u32 {
+    let red_brick = hex_rgb(0xB4533C);
+    let deep_brick = hex_rgb(0x9E4632);
+    let white_trim = hex_rgb(0xF7F4EC);
+    let slate_roof = hex_rgb(0x4D5560);
+    let terra_roof = hex_rgb(0x8E4332);
 
-    meshes.add_rect_xz(MaterialId::Grass, px0, pz0, px1, pz1, PLOT_Y, 14.0, lawn_tint);
+    meshes.add_rect_xz(MaterialId::Grass, px0, pz0, px1, pz1, PLOT_Y, 14.0, hex_rgb(0xEAF2E0));
 
+    // Perimeter red-brick boundary walls with iron grille top rails + iconic entrance gate!
     let mx = (px0 + px1) * 0.5;
     let mz = (pz0 + pz1) * 0.5;
+    let gate_gap = 6.5;
 
-    meshes.add_rect_xz(MaterialId::Sidewalk, mx - 2.6, pz0, mx + 2.6, pz1, PLOT_Y + 0.025, 6.0, path_tint);
-    meshes.add_rect_xz(MaterialId::Sidewalk, px0, mz - 2.6, px1, mz + 2.6, PLOT_Y + 0.025, 6.0, path_tint);
-    meshes.add_rect_xz(MaterialId::Sidewalk, mx - 8.5, mz - 8.5, mx + 8.5, mz + 8.5, PLOT_Y + 0.035, 5.5, hex_rgb(0xFAF6EE));
+    meshes.add_boundary_wall(px0 + 0.5, pz0 + 0.5, mx - gate_gap, pz0 + 0.5, PLOT_Y, MaterialId::FacadeBrick, red_brick);
+    meshes.add_boundary_wall(mx + gate_gap, pz0 + 0.5, px1 - 0.5, pz0 + 0.5, PLOT_Y, MaterialId::FacadeBrick, red_brick);
+    meshes.add_boundary_wall(px0 + 0.5, pz1 - 0.5, mx - gate_gap, pz1 - 0.5, PLOT_Y, MaterialId::FacadeBrick, red_brick);
+    meshes.add_boundary_wall(mx + gate_gap, pz1 - 0.5, px1 - 0.5, pz1 - 0.5, PLOT_Y, MaterialId::FacadeBrick, red_brick);
+    meshes.add_boundary_wall(px0 + 0.5, pz0 + 0.5, px0 + 0.5, pz1 - 0.5, PLOT_Y, MaterialId::FacadeBrick, red_brick);
+    meshes.add_boundary_wall(px1 - 0.5, pz0 + 0.5, px1 - 0.5, pz1 - 0.5, PLOT_Y, MaterialId::FacadeBrick, red_brick);
+
+    // Iconic colonial college entrance gate pillars & arch lintel on South (+Z) side
+    for &gx in &[mx - gate_gap, mx + gate_gap] {
+        meshes.add_box_centered(MaterialId::FacadeBrick, MaterialId::Sidewalk, gx, PLOT_Y, pz1 - 0.5, 1.5, 5.2, 1.5, 3.5, 3.5, red_brick, white_trim);
+        meshes.add_box_centered(MaterialId::FacadeStucco, MaterialId::Sidewalk, gx, PLOT_Y + 5.2, pz1 - 0.5, 1.9, 0.55, 1.9, 3.0, 3.0, white_trim, white_trim);
+    }
+    meshes.add_box_centered(MaterialId::FacadeStucco, MaterialId::Sidewalk, mx, PLOT_Y + 5.05, pz1 - 0.5, gate_gap * 2.0 + 1.8, 0.9, 1.1, 6.0, 4.0, white_trim, white_trim);
+    // Gate college neon/brass signboard
+    meshes.add_neon_sign(mx, PLOT_Y + 5.5, pz1 + 0.08, 6.2, 1.2, 0, if bi % 2 == 0 { 2 } else { 0 });
+
+    // Paved walkways leading from entrance gate into quad
+    meshes.add_rect_xz(MaterialId::Sidewalk, mx - 2.8, pz0 + 0.8, mx + 2.8, pz1 - 0.8, PLOT_Y + 0.025, 6.0, hex_rgb(0xEFEAE0));
+    meshes.add_rect_xz(MaterialId::Sidewalk, px0 + 0.8, mz - 2.6, px1 - 0.8, mz + 2.6, PLOT_Y + 0.025, 6.0, hex_rgb(0xEFEAE0));
+
+    // Block 1 on origin: dedicated Heritage Cricket Ground!
+    if bi == 1 && is_origin {
+        // Lush outfield ring + sandy central cricket pitch
+        meshes.add_prism(MaterialId::Grass, MaterialId::Grass, mx, PLOT_Y + 0.01, mz, 33.0, 33.0, 0.03, 18, 10.0, hex_rgb(0xDCECCF), hex_rgb(0xDCECCF));
+        meshes.add_rect_xz(MaterialId::Sidewalk, mx - 1.8, mz - 11.0, mx + 1.8, mz + 11.0, PLOT_Y + 0.048, 4.0, hex_rgb(0xDFC9A1));
+        // Small colonial cricket pavilion on north edge
+        meshes.add_box_centered(MaterialId::FacadeBrick, MaterialId::Sidewalk, mx, PLOT_Y, pz0 + 8.5, 22.0, 5.2, 8.5, 6.0, 5.0, red_brick, white_trim);
+        meshes.add_gable_roof(MaterialId::Roof, MaterialId::FacadeStucco, mx - 11.5, pz0 + 3.8, mx + 11.5, pz0 + 13.2, PLOT_Y + 5.2, 2.8, true, terra_roof, white_trim);
+        for &col_x in &[-8.0, -4.0, 0.0, 4.0, 8.0] {
+            meshes.add_box_centered(MaterialId::FacadeStucco, MaterialId::Sidewalk, mx + col_x, PLOT_Y, pz0 + 13.4, 0.55, 4.2, 0.55, 2.5, 2.5, white_trim, white_trim);
+        }
+        // Shade neem trees outside boundary oval
+        for &tx in &[px0 + 6.0, px1 - 6.0, px0 + 11.0, px1 - 11.0] {
+            push_tree(props, tx, PLOT_Y, pz0 + 9.0, rng.range_f32(1.15, 1.55), rng);
+            push_tree(props, tx, PLOT_Y, pz1 - 9.0, rng.range_f32(1.1, 1.5), rng);
+        }
+        return 1;
+    }
 
     let mut buildings = 0u32;
-    let mut trees = 0u32;
 
-    let slots = [
-        (px0 + 4.0, pz0 + 4.0, mx - 6.0, mz - 6.0),
-        (mx + 6.0, pz0 + 4.0, px1 - 4.0, mz - 6.0),
-        (px0 + 4.0, mz + 6.0, mx - 6.0, pz1 - 4.0),
-        (mx + 6.0, mz + 6.0, px1 - 4.0, pz1 - 4.0),
-    ];
+    // Grand Red-Brick Colonial Main College Wing (North edge of quad)
+    let wing_w = (px1 - px0) * 0.78;
+    let wing_d = 17.5;
+    let wing_h = if bi == 0 { 13.2 } else { 10.6 };
+    let wx0 = mx - wing_w * 0.5;
+    let wx1 = mx + wing_w * 0.5;
+    let wz0 = pz0 + 5.5;
+    let wz1 = wz0 + wing_d;
 
-    for (si, &(sx0, sz0, sx1, sz1)) in slots.iter().enumerate() {
-        let should_build = if include_clock_tower {
-            si != 3
-        } else {
-            si == 0 || si == 2 || rng.chance(0.58)
-        };
+    // White limestone plinth base
+    meshes.add_box_bounds(MaterialId::Sidewalk, MaterialId::Sidewalk, wx0 - 0.6, PLOT_Y, wz0 - 0.6, wx1 + 0.6, PLOT_Y + 1.0, wz1 + 0.6, 5.0, 5.0, white_trim, white_trim);
+    // Red-brick colonial main facade
+    meshes.add_box_bounds(MaterialId::FacadeBrick, MaterialId::Sidewalk, wx0, PLOT_Y + 1.0, wz0, wx1, PLOT_Y + 1.0 + wing_h, wz1, 7.0, 6.0, red_brick, white_trim);
+    // White pillared veranda colonnade along front (+Z) face!
+    let pillars = 9;
+    for i in 0..pillars {
+        let px = wx0 + 1.8 + i as f32 * ((wing_w - 3.6) / (pillars - 1) as f32);
+        meshes.add_box_centered(MaterialId::FacadeStucco, MaterialId::Sidewalk, px, PLOT_Y + 1.0, wz1 + 1.55, 0.72, wing_h * 0.88, 0.72, 3.0, 3.0, white_trim, white_trim);
+    }
+    // White classical cornice & veranda entablature beam
+    meshes.add_box_bounds(MaterialId::FacadeStucco, MaterialId::Sidewalk, wx0 - 0.5, PLOT_Y + 1.0 + wing_h * 0.88, wz1 - 0.2, wx1 + 0.5, PLOT_Y + 1.0 + wing_h + 0.5, wz1 + 2.2, 5.0, 5.0, white_trim, white_trim);
+    meshes.add_window_facade_bands(wx0, wz0, wx1, wz1, PLOT_Y + 1.2, PLOT_Y + 1.0 + wing_h, 4.1, rng.next_f32(), rng.next_f32());
+    // Steep colonial pitched roof
+    meshes.add_gable_roof(MaterialId::Roof, MaterialId::FacadeStucco, wx0 - 0.6, wz0 - 0.6, wx1 + 0.6, wz1 + 0.6, PLOT_Y + 1.5 + wing_h, 4.8, true, if bi % 2 == 0 { terra_roof } else { slate_roof }, white_trim);
+    buildings += 1;
 
-        if should_build {
-            let use_brick = rng.chance(0.45);
-            let wall_mat = if use_brick {
-                MaterialId::FacadeBrick
-            } else {
-                MaterialId::FacadeStucco
-            };
-            let wall_c = hex_rgb(if use_brick {
-                *rng.pick(&brick_palette)
-            } else {
-                *rng.pick(&stucco_palette)
-            });
-            let roof_c = hex_rgb(*rng.pick(&roof_palette));
+    // Signature St. Stephen's / Faculty of Arts Clock Tower!
+    if is_origin && bi == 0 {
+        let tower_h = 26.5;
+        meshes.add_box_centered(MaterialId::FacadeBrick, MaterialId::Sidewalk, mx, PLOT_Y + 1.0, wz1 + 1.2, 7.6, tower_h, 7.6, 6.0, 5.0, deep_brick, white_trim);
+        // White corner quoins / bands
+        for &by in &[8.5, 16.5, 22.0] {
+            meshes.add_box_centered(MaterialId::FacadeStucco, MaterialId::Sidewalk, mx, PLOT_Y + by, wz1 + 1.2, 8.1, 0.75, 8.1, 5.0, 5.0, white_trim, white_trim);
+        }
+        // Illuminated heritage clock faces
+        meshes.add_box_centered(MaterialId::GlassWindow, MaterialId::Sidewalk, mx, PLOT_Y + tower_h - 3.6, wz1 + 1.2, 7.9, 3.0, 3.0, 3.0, 3.0, hex_rgb(0xFFF1C6), white_trim);
+        meshes.add_box_centered(MaterialId::GlassWindow, MaterialId::Sidewalk, mx, PLOT_Y + tower_h - 3.6, wz1 + 1.2, 3.0, 3.0, 7.9, 3.0, 3.0, hex_rgb(0xFFF1C6), white_trim);
+        // Pyramidal slate spire
+        meshes.add_pyramid_roof(MaterialId::Roof, mx - 4.4, wz1 + 1.2 - 4.4, mx + 4.4, wz1 + 1.2 + 4.4, PLOT_Y + 1.0 + tower_h, 9.8, hex_rgb(0x3D4C5A));
+    }
 
-            let w = (sx1 - sx0) * rng.range_f32(0.72, 0.94);
-            let d = (sz1 - sz0) * rng.range_f32(0.62, 0.88);
-            let bx = (sx0 + sx1) * 0.5;
-            let bz = (sz0 + sz1) * 0.5;
-            let stories = rng.range_usize(2, 5);
-            let floor_h = 3.8;
+    // Flanking side wing hall
+    let side_x = if bi % 2 == 0 { px0 + 13.0 } else { px1 - 13.0 };
+    meshes.add_box_centered(MaterialId::FacadeBrick, MaterialId::Sidewalk, side_x, PLOT_Y, mz + 10.0, 13.5, 9.4, 24.0, 6.8, 5.0, red_brick, white_trim);
+    meshes.add_window_facade_bands(side_x - 6.75, mz - 2.0, side_x + 6.75, mz + 22.0, PLOT_Y + 0.5, PLOT_Y + 9.4, 3.8, rng.next_f32(), rng.next_f32());
+    meshes.add_gable_roof(MaterialId::Roof, MaterialId::FacadeStucco, side_x - 7.2, mz - 2.5, side_x + 7.2, mz + 22.5, PLOT_Y + 9.4, 3.5, false, terra_roof, white_trim);
+    buildings += 1;
+
+    // Lush heritage courtyard shade trees
+    let tree_x_opp = if bi % 2 == 0 { px1 - 14.0 } else { px0 + 14.0 };
+    for i in 0..6 {
+        push_tree(
+            props,
+            tree_x_opp + rng.range_f32(-9.0, 9.0),
+            PLOT_Y,
+            mz + 2.0 + i as f32 * 4.5 + rng.range_f32(-1.5, 1.5),
+            rng.range_f32(1.05, 1.65),
+            rng,
+        );
+    }
+
+    buildings
+}
+
+// =========================================================================
+// DISTRICT 2: KAMLA NAGAR & OLD MARKET ZONE
+// Dense flat-roofed Delhi apartments, balconies, water tanks, AC units, awnings & neon Hindi/English signs
+// =========================================================================
+#[allow(clippy::too_many_arguments)]
+fn build_kamla_nagar_block(
+    meshes: &mut ChunkMeshSet,
+    props: &mut ChunkProps,
+    rng: &mut Rng,
+    px0: f32,
+    pz0: f32,
+    px1: f32,
+    pz1: f32,
+    bi: usize,
+) -> u32 {
+    meshes.add_rect_xz(MaterialId::Sidewalk, px0, pz0, px1, pz1, PLOT_Y, 5.5, hex_rgb(0xDAD3C6));
+
+    let plaster_palette = [0xF2DEC2, 0xE6D3B8, 0xD8E2D8, 0xF3D4CB, 0xDCE3EB, 0xEDE5C7];
+    let awning_palette = [0xB33B2E, 0x295A82, 0x3C6E47, 0xC27B29, 0x6B4E71];
+    let shutter_c = hex_rgb(0x5B636E);
+    let parapet_c = hex_rgb(0xECE6DA);
+
+    let cols = 3;
+    let rows = 3;
+    let cw = (px1 - px0 - 4.0) / cols as f32;
+    let cd = (pz1 - pz0 - 4.0) / rows as f32;
+    let mut buildings = 0u32;
+
+    for ix in 0..cols {
+        for iz in 0..rows {
+            // Tight Old-Delhi gali alleyways between dense apartment blocks!
+            let x0 = px0 + 2.0 + ix as f32 * cw + 1.1;
+            let x1 = px0 + 2.0 + (ix + 1) as f32 * cw - 1.1;
+            let z0 = pz0 + 2.0 + iz as f32 * cd + 1.1;
+            let z1 = pz0 + 2.0 + (iz + 1) as f32 * cd - 1.1;
+
+            let stories = rng.range_usize(3, 5); // 3-4 story flat-roofed Kamla Nagar blocks
+            let floor_h = 3.45;
             let h = stories as f32 * floor_h;
+            let wall_c = hex_rgb(*rng.pick(&plaster_palette));
+            let wall_mat = if rng.chance(0.28) { MaterialId::FacadeBrick } else { MaterialId::FacadeStucco };
+            let awning_c = hex_rgb(*rng.pick(&awning_palette));
 
-            let x0 = bx - w * 0.5;
-            let x1 = bx + w * 0.5;
-            let z0 = bz - d * 0.5;
-            let z1 = bz + d * 0.5;
+            meshes.add_box_bounds(wall_mat, MaterialId::Roof, x0, PLOT_Y, z0, x1, PLOT_Y + h, z1, 6.2, 5.5, wall_c, hex_rgb(0x9E9B95));
+            meshes.add_window_facade_bands(x0, z0, x1, z1, PLOT_Y + floor_h, PLOT_Y + h, floor_h, rng.next_f32(), rng.next_f32());
 
-            // Stone plinth
-            meshes.add_box_bounds(MaterialId::Sidewalk, MaterialId::Sidewalk, x0 - 0.5, PLOT_Y, z0 - 0.5, x1 + 0.5, PLOT_Y + 0.95, z1 + 0.5, 5.0, 5.0, hex_rgb(0xCFC9BD), hex_rgb(0xDBD5C9));
-            // Main hall body
-            meshes.add_box_bounds(wall_mat, wall_mat, x0, PLOT_Y + 0.95, z0, x1, PLOT_Y + 0.95 + h, z1, 7.5, 7.5, wall_c, shade_rgb(wall_c, 0.95));
-            // Reflective glass windows with selective warm emissive interior rooms
-            meshes.add_window_facade_bands(x0, z0, x1, z1, PLOT_Y + 0.95, PLOT_Y + 0.95 + h, floor_h, rng.next_f32(), rng.next_f32());
-            // Cornice trim
-            meshes.add_box_bounds(MaterialId::Sidewalk, MaterialId::Sidewalk, x0 - 0.45, PLOT_Y + 0.95 + h, z0 - 0.45, x1 + 0.45, PLOT_Y + 1.48 + h, z1 + 0.45, 5.0, 5.0, hex_rgb(0xF5F0E6), hex_rgb(0xFAF6EE));
-            // Gabled roof
-            meshes.add_gable_roof(MaterialId::Roof, wall_mat, x0 - 0.55, z0 - 0.55, x1 + 0.55, z1 + 0.55, PLOT_Y + 1.48 + h, rng.range_f32(3.6, 5.4), w >= d, roof_c, wall_c);
+            // Flat rooftop parapet wall + stair bulkhead
+            meshes.add_box_bounds(MaterialId::Sidewalk, MaterialId::Roof, x0 - 0.15, PLOT_Y + h, z0 - 0.15, x1 + 0.15, PLOT_Y + h + 0.95, z1 + 0.15, 4.5, 4.5, parapet_c, hex_rgb(0x8C8984));
+            meshes.add_box_bounds(MaterialId::FacadeStucco, MaterialId::Roof, x0 + 1.8, PLOT_Y + h + 0.95, z0 + 1.8, x0 + 5.8, PLOT_Y + h + 3.4, z0 + 5.8, 4.0, 4.0, shade_rgb(wall_c, 0.94), hex_rgb(0x8D8B86));
+
+            // Metal / Sintex rooftop water tanks (instanced!)
+            props.tanks.extend_from_slice(&[x1 - 3.2, PLOT_Y + h + 0.95, z1 - 3.2, rng.range_f32(0.95, 1.35)]);
+            if rng.chance(0.65) {
+                props.tanks.extend_from_slice(&[x1 - 5.4, PLOT_Y + h + 0.95, z1 - 2.6, rng.range_f32(0.75, 1.05)]);
+            }
+
+            // Ground-floor corrugated tin awnings & shuttered shops on outer street faces
+            let mx = (x0 + x1) * 0.5;
+            let mz = (z0 + z1) * 0.5;
+            let is_south = iz == rows - 1;
+            let is_north = iz == 0;
+            let is_east = ix == cols - 1;
+            let is_west = ix == 0;
+
+            if is_south {
+                // Shuttered shop strip + tin awning + glowing Hindi/English Neon Sign!
+                meshes.add_box_bounds(MaterialId::Roof, MaterialId::Roof, x0 + 0.8, PLOT_Y, z1, x1 - 0.8, PLOT_Y + 2.8, z1 + 0.18, 4.0, 4.0, shutter_c, shutter_c);
+                meshes.add_box_bounds(MaterialId::Roof, MaterialId::Roof, x0 + 0.3, PLOT_Y + 2.95, z1, x1 - 0.3, PLOT_Y + 3.25, z1 + 2.2, 3.0, 3.0, awning_c, shade_rgb(awning_c, 1.08));
+                // Glowing neon shop signboard
+                let sign_idx = ((ix + iz * 3 + bi) % 8) as u8;
+                meshes.add_neon_sign(mx, PLOT_Y + 4.35, z1 + 0.25, (x1 - x0) * 0.72, 1.55, 0, sign_idx);
+                // Recessed concrete balcony slab on 2nd/3rd floor + split AC units!
+                for fl in 1..stories {
+                    let by = PLOT_Y + fl as f32 * floor_h;
+                    meshes.add_box_bounds(MaterialId::Sidewalk, MaterialId::Sidewalk, x0 + 1.2, by, z1, x1 - 1.2, by + 0.25, z1 + 1.15, 4.0, 4.0, parapet_c, parapet_c);
+                    meshes.add_box_bounds(MaterialId::Roof, MaterialId::Roof, x0 + 1.2, by + 0.95, z1 + 1.08, x1 - 1.2, by + 1.08, z1 + 1.16, 4.0, 4.0, hex_rgb(0x282E35), hex_rgb(0x282E35));
+                    props.ac_units.extend_from_slice(&[x0 + 2.4, by + 1.2, z1 + 0.22, 0.0, rng.range_f32(0.85, 1.15)]);
+                }
+            }
+            if is_north {
+                meshes.add_box_bounds(MaterialId::Roof, MaterialId::Roof, x0 + 0.3, PLOT_Y + 2.95, z0 - 2.1, x1 - 0.3, PLOT_Y + 3.25, z0, 3.0, 3.0, awning_c, awning_c);
+                let sign_idx = ((ix * 2 + bi + 3) % 8) as u8;
+                meshes.add_neon_sign(mx, PLOT_Y + 4.35, z0 - 0.25, (x1 - x0) * 0.68, 1.5, 1, sign_idx);
+                props.ac_units.extend_from_slice(&[x1 - 2.6, PLOT_Y + floor_h * 1.6, z0 - 0.22, std::f32::consts::PI, 1.0]);
+            }
+            if is_east {
+                meshes.add_box_bounds(MaterialId::Roof, MaterialId::Roof, x1, PLOT_Y + 2.95, z0 + 0.3, x1 + 2.1, PLOT_Y + 3.25, z1 - 0.3, 3.0, 3.0, awning_c, awning_c);
+                let sign_idx = ((iz + bi * 2 + 5) % 8) as u8;
+                meshes.add_neon_sign(x1 + 0.25, PLOT_Y + 4.35, mz, (z1 - z0) * 0.68, 1.5, 2, sign_idx);
+                props.ac_units.extend_from_slice(&[x1 + 0.22, PLOT_Y + floor_h * 2.2, z0 + 2.5, std::f32::consts::FRAC_PI_2, 1.0]);
+            }
+            if is_west {
+                meshes.add_box_bounds(MaterialId::Roof, MaterialId::Roof, x0 - 2.1, PLOT_Y + 2.95, z0 + 0.3, x0, PLOT_Y + 3.25, z1 - 0.3, 3.0, 3.0, awning_c, awning_c);
+                let sign_idx = ((iz * 3 + bi + 1) % 8) as u8;
+                meshes.add_neon_sign(x0 - 0.25, PLOT_Y + 4.35, mz, (z1 - z0) * 0.68, 1.5, 3, sign_idx);
+            }
+
             buildings += 1;
-
-            if include_clock_tower && si == 0 {
-                let tx = x1 - 4.0;
-                let tz = z1 - 4.0;
-                let tower_h = h + 18.5;
-                meshes.add_box_centered(MaterialId::FacadeStucco, MaterialId::Sidewalk, tx, PLOT_Y + 0.95, tz, 6.2, tower_h, 6.2, 6.5, 5.0, hex_rgb(0xF5ECDC), hex_rgb(0xEDE6D8));
-                // Glowing clock faces using GlassWindow emissive accent band
-                let face_y = PLOT_Y + 0.95 + tower_h - 4.2;
-                meshes.add_box_centered(MaterialId::GlassWindow, MaterialId::Sidewalk, tx, face_y, tz, 6.45, 2.7, 2.7, 2.7, 4.0, hex_rgb(0xFFF3D4), hex_rgb(0xEDE6D8));
-                meshes.add_box_centered(MaterialId::GlassWindow, MaterialId::Sidewalk, tx, face_y, tz, 2.7, 2.7, 6.45, 2.7, 4.0, hex_rgb(0xFFF3D4), hex_rgb(0xEDE6D8));
-                // Spire
-                meshes.add_pyramid_roof(MaterialId::Roof, tx - 3.7, tz - 3.7, tx + 3.7, tz + 3.7, PLOT_Y + 0.95 + tower_h, 8.2, hex_rgb(0x4F687E));
-            }
-        } else {
-            let count = rng.range_usize(3, 6);
-            for _ in 0..count {
-                let tx = rng.range_f32(sx0 + 3.5, sx1 - 3.5);
-                let tz = rng.range_f32(sz0 + 3.5, sz1 - 3.5);
-                push_tree(tree_instances, tx, PLOT_Y, tz, rng.range_f32(1.0, 1.5), rng);
-                trees += 1;
-            }
         }
     }
 
-    // Quad sculpture pedestal
-    meshes.add_prism(MaterialId::Sidewalk, MaterialId::Sidewalk, mx, PLOT_Y + 0.035, mz, 2.6, 2.2, 0.72, 8, 4.0, hex_rgb(0xC9C3B8), hex_rgb(0xDED8CD));
-    meshes.add_prism(MaterialId::Sidewalk, MaterialId::Sidewalk, mx, PLOT_Y + 0.755, mz, 0.85, 0.55, 2.5, 6, 3.0, hex_rgb(0xECE7DE), hex_rgb(0xF6F2EA));
+    buildings
+}
 
-    (buildings, trees)
+// =========================================================================
+// DISTRICT 3: VISHWAVIDYALAYA METRO & ARTERIAL HIGHWAY
+// Massive elevated concrete viaduct, Y-pillars, tracks, full station, ramps & barriers
+// =========================================================================
+fn build_metro_corridor(
+    meshes: &mut ChunkMeshSet,
+    props: &mut ChunkProps,
+    has_station: bool,
+    is_vishwavidyalaya: bool,
+) {
+    let viaduct_y = 9.4;
+    let deck_thick = 1.65;
+    let half_w = 5.4;
+    let z_center = 100.0;
+    let concrete = hex_rgb(0xCBC7C0);
+    let dark_c = hex_rgb(0x9A968F);
+    let rail_c = hex_rgb(0x525860);
+    let metro_blue = hex_rgb(0x28568C);
+    let metro_yellow = hex_rgb(0xE8B23A);
+
+    // Concrete elevated viaduct deck running seamlessly across the ENTIRE 200m chunk (East <-> West)!
+    meshes.add_box_bounds(
+        MaterialId::Sidewalk,
+        MaterialId::Sidewalk,
+        0.0,
+        viaduct_y,
+        z_center - half_w,
+        CHUNK_SIZE,
+        viaduct_y + deck_thick,
+        z_center + half_w,
+        8.0,
+        8.0,
+        concrete,
+        dark_c,
+    );
+    // Twin acoustic concrete side parapets with yellow-line Delhi Metro stripe
+    for &side in &[-1.0f32, 1.0f32] {
+        let pz = z_center + side * (half_w - 0.35);
+        meshes.add_box_bounds(
+            MaterialId::Sidewalk,
+            MaterialId::Sidewalk,
+            0.0,
+            viaduct_y + deck_thick,
+            pz - 0.35,
+            CHUNK_SIZE,
+            viaduct_y + deck_thick + 1.45,
+            pz + 0.35,
+            6.0,
+            4.0,
+            concrete,
+            hex_rgb(0xD8D4CC),
+        );
+        // Yellow Line accent stripe along viaduct flank
+        let stripe_z = z_center + side * (half_w + 0.04);
+        meshes.add_box_bounds(
+            MaterialId::RoadMarkings,
+            MaterialId::RoadMarkings,
+            0.0,
+            viaduct_y + deck_thick * 0.45,
+            stripe_z - 0.05,
+            CHUNK_SIZE,
+            viaduct_y + deck_thick * 0.78,
+            stripe_z + 0.05,
+            6.0,
+            4.0,
+            metro_yellow,
+            metro_yellow,
+        );
+    }
+
+    // Twin parallel steel Metro tracks + overhead catenary portals
+    for &tz in &[z_center - 2.2, z_center + 2.2] {
+        meshes.add_box_bounds(MaterialId::Roof, MaterialId::Roof, 0.0, viaduct_y + deck_thick, tz - 0.75, CHUNK_SIZE, viaduct_y + deck_thick + 0.22, tz + 0.75, 4.0, 4.0, rail_c, rail_c);
+    }
+
+    // Signature Y-shaped concrete pillars spaced every 28m (avoiding center roundabout at x=100)
+    for &px in &[14.0, 42.0, 70.0, 130.0, 158.0, 186.0] {
+        meshes.add_metro_y_pillar(px, z_center, ROAD_Y, viaduct_y);
+        // Steel overhead catenary mast
+        meshes.add_box_centered(MaterialId::Roof, MaterialId::Roof, px, viaduct_y + deck_thick, z_center, 0.32, 4.8, 0.32, 3.0, 3.0, rail_c, rail_c);
+        meshes.add_box_centered(MaterialId::Roof, MaterialId::Roof, px, viaduct_y + deck_thick + 4.4, z_center, 0.24, 0.22, 6.2, 3.0, 3.0, rail_c, rail_c);
+    }
+
+    // Flyover ramp connecting ground arterial up toward elevated bypass lane on non-station side
+    if !has_station {
+        meshes.add_flyover_ramp_x(18.0, 62.0, 108.0, 115.5, 0.0, 5.2);
+        meshes.add_box_bounds(MaterialId::Asphalt, MaterialId::Asphalt, 62.0, 4.8, 108.0, 138.0, 5.2, 115.5, 10.0, 10.0, hex_rgb(0xECEEF0), hex_rgb(0xECEEF0));
+        meshes.add_flyover_ramp_x(138.0, 182.0, 108.0, 115.5, 5.2, 0.0);
+    }
+
+    // Full Elevated VISHWAVIDYALAYA METRO STATION spanning x = 58..142!
+    if has_station {
+        let sx0 = 58.0;
+        let sx1 = 142.0;
+        let smx = 100.0;
+        let st_z0 = z_center - 10.5;
+        let st_z1 = z_center + 10.5;
+
+        // Concourse level deck below tracks
+        meshes.add_box_bounds(MaterialId::FacadeStucco, MaterialId::Sidewalk, sx0, 5.4, st_z0, sx1, 9.5, st_z1, 8.0, 6.0, hex_rgb(0xE8ECEF), concrete);
+        // Glass concourse curtain wall bands
+        meshes.add_window_facade_bands(sx0, st_z0, sx1, st_z1, 5.5, 9.3, 3.6, 0.1, 0.2);
+
+        // Sweeping steel-and-blue arched canopy roof over platforms
+        meshes.add_box_bounds(MaterialId::Roof, MaterialId::Roof, sx0 - 1.5, viaduct_y + 6.4, st_z0 - 1.2, sx1 + 1.5, viaduct_y + 7.2, st_z1 + 1.2, 8.0, 8.0, metro_blue, hex_rgb(0xC8D1DA));
+        // Roof support columns along platform edges
+        for i in 0..7 {
+            let cx = sx0 + 4.0 + i as f32 * 12.6;
+            meshes.add_box_centered(MaterialId::FacadeStucco, MaterialId::Sidewalk, cx, viaduct_y + deck_thick, st_z0 + 1.0, 0.6, 4.9, 0.6, 3.0, 3.0, hex_rgb(0xDCE2E8), metro_blue);
+            meshes.add_box_centered(MaterialId::FacadeStucco, MaterialId::Sidewalk, cx, viaduct_y + deck_thick, st_z1 - 1.0, 0.6, 4.9, 0.6, 3.0, 3.0, hex_rgb(0xDCE2E8), metro_blue);
+        }
+
+        // Glowing Vishwavidyalaya Metro Station Signboards (atlas slot 4 = METRO • मेट्रो!)
+        meshes.add_neon_sign(smx, 10.6, st_z1 + 0.3, 14.0, 2.3, 0, 4);
+        meshes.add_neon_sign(smx, 10.6, st_z0 - 0.3, 14.0, 2.3, 1, 4);
+        if is_vishwavidyalaya {
+            meshes.add_neon_sign(sx1 + 0.3, 10.6, z_center, 11.0, 2.1, 2, 4);
+            meshes.add_neon_sign(sx0 - 0.3, 10.6, z_center, 11.0, 2.1, 3, 4);
+        }
+
+        // Instanced glowing station platform light strips!
+        for &lx in &[72.0, 86.0, 100.0, 114.0, 128.0] {
+            props.metro_lights.extend_from_slice(&[lx, viaduct_y + 6.28, z_center - 8.2, 0.0, 8.5]);
+            props.metro_lights.extend_from_slice(&[lx, viaduct_y + 6.28, z_center + 8.2, 0.0, 8.5]);
+        }
+
+        // Staircase & escalator wings descending to street footpaths on both sides
+        for &side in &[-1.0f32, 1.0f32] {
+            let sz = z_center + side * 14.5;
+            meshes.add_box_centered(MaterialId::Sidewalk, MaterialId::Roof, sx0 + 8.0, 0.18, sz, 11.5, 5.4, 5.5, 5.0, 5.0, concrete, metro_blue);
+            meshes.add_box_centered(MaterialId::Sidewalk, MaterialId::Roof, sx1 - 8.0, 0.18, sz, 11.5, 5.4, 5.5, 5.0, 5.0, concrete, metro_blue);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_civic_midrise_block(
+fn build_metro_side_block(
     meshes: &mut ChunkMeshSet,
-    tree_instances: &mut Vec<f32>,
+    props: &mut ChunkProps,
     rng: &mut Rng,
     px0: f32,
     pz0: f32,
     px1: f32,
     pz1: f32,
-) -> (u32, u32) {
-    let plaza_tint = hex_rgb(0xDFDFE2);
-    let stucco_palette = [0xEDF0F2, 0xD8DFE6, 0xE6E4DF, 0xC8D1DA];
-    let trim_tint = hex_rgb(0xF2F4F6);
-
-    meshes.add_rect_xz(MaterialId::Sidewalk, px0, pz0, px1, pz1, PLOT_Y, 6.5, plaza_tint);
-
+    _bi: usize,
+) -> u32 {
+    // Sleek commercial plazas & civic towers framing the Vishwavidyalaya Metro avenue
+    meshes.add_rect_xz(MaterialId::Sidewalk, px0, pz0, px1, pz1, PLOT_Y, 6.5, hex_rgb(0xDADCE0));
     let mx = (px0 + px1) * 0.5;
     let mz = (pz0 + pz1) * 0.5;
-    meshes.add_rect_xz(MaterialId::Grass, mx - 4.2, mz - 4.2, mx + 4.2, mz + 4.2, PLOT_Y + 0.04, 12.0, hex_rgb(0xEEF4E8));
+    meshes.add_rect_xz(MaterialId::Grass, mx - 6.0, mz - 6.0, mx + 6.0, mz + 6.0, PLOT_Y + 0.04, 12.0, hex_rgb(0xE8F2E0));
+    push_tree(props, mx, PLOT_Y + 0.04, mz, 1.35, rng);
 
     let mut buildings = 0u32;
-    let mut trees = 0u32;
-
     let slots = [
-        (px0 + 3.0, pz0 + 3.0, mx - 3.5, mz - 3.5),
-        (mx + 3.5, pz0 + 3.0, px1 - 3.0, mz - 3.5),
-        (px0 + 3.0, mz + 3.5, mx - 3.5, pz1 - 3.0),
-        (mx + 3.5, mz + 3.5, px1 - 3.0, pz1 - 3.0),
+        (px0 + 4.0, pz0 + 4.0, mx - 4.0, mz - 4.0),
+        (mx + 4.0, pz0 + 4.0, px1 - 4.0, mz - 4.0),
+        (px0 + 4.0, mz + 4.0, mx - 4.0, pz1 - 4.0),
+        (mx + 4.0, mz + 4.0, px1 - 4.0, pz1 - 4.0),
     ];
-
     for &(sx0, sz0, sx1, sz1) in &slots {
-        if rng.chance(0.14) {
-            meshes.add_rect_xz(MaterialId::Grass, sx0 + 1.5, sz0 + 1.5, sx1 - 1.5, sz1 - 1.5, PLOT_Y + 0.03, 12.0, hex_rgb(0xEEF4E8));
-            for _ in 0..4 {
-                push_tree(
-                    tree_instances,
-                    rng.range_f32(sx0 + 4.0, sx1 - 4.0),
-                    PLOT_Y + 0.03,
-                    rng.range_f32(sz0 + 4.0, sz1 - 4.0),
-                    rng.range_f32(0.95, 1.38),
-                    rng,
-                );
-                trees += 1;
-            }
+        if rng.chance(0.22) {
+            push_tree(props, (sx0 + sx1) * 0.5, PLOT_Y, (sz0 + sz1) * 0.5, 1.25, rng);
             continue;
         }
-
         let cx = (sx0 + sx1) * 0.5;
         let cz = (sz0 + sz1) * 0.5;
-        let w = (sx1 - sx0) * rng.range_f32(0.72, 0.92);
-        let d = (sz1 - sz0) * rng.range_f32(0.72, 0.92);
-        let wall_c = hex_rgb(*rng.pick(&stucco_palette));
+        let w = (sx1 - sx0) * rng.range_f32(0.72, 0.90);
+        let d = (sz1 - sz0) * rng.range_f32(0.72, 0.90);
+        let stories = rng.range_usize(4, 10);
         let floor_h = 3.6;
-        let stories = rng.range_usize(5, 12);
         let h = stories as f32 * floor_h;
+        let wall_c = hex_rgb(*rng.pick(&[0xDDE3E8, 0xC8D2DC, 0xE6DFD6, 0xBAC4CE]));
 
-        let podium_h = (h * 0.24).clamp(4.2, 8.5);
-        meshes.add_box_centered(MaterialId::FacadeStucco, MaterialId::Roof, cx, PLOT_Y, cz, w, podium_h, d, 8.0, 6.0, shade_rgb(wall_c, 0.94), hex_rgb(0xA4ACB5));
-        meshes.add_window_facade_bands(cx - w * 0.5, cz - d * 0.5, cx + w * 0.5, cz + d * 0.5, PLOT_Y + 0.35, PLOT_Y + podium_h, floor_h, rng.next_f32(), rng.next_f32());
-
-        let tw = w * rng.range_f32(0.68, 0.86);
-        let td = d * rng.range_f32(0.68, 0.86);
-        let tx0 = cx - tw * 0.5;
-        let tx1 = cx + tw * 0.5;
-        let tz0 = cz - td * 0.5;
-        let tz1 = cz + td * 0.5;
-
-        meshes.add_box_bounds(MaterialId::FacadeStucco, MaterialId::Roof, tx0, PLOT_Y + podium_h, tz0, tx1, PLOT_Y + h, tz1, 8.0, 6.0, wall_c, hex_rgb(0x9BA3AC));
-        meshes.add_window_facade_bands(tx0, tz0, tx1, tz1, PLOT_Y + podium_h, PLOT_Y + h, floor_h, rng.next_f32(), rng.next_f32());
-
-        meshes.add_box_bounds(MaterialId::Sidewalk, MaterialId::Roof, tx0 - 0.22, PLOT_Y + h, tz0 - 0.22, tx1 + 0.22, PLOT_Y + h + 0.8, tz1 + 0.22, 5.0, 5.0, trim_tint, hex_rgb(0x929AA3));
-
-        // Mechanical rooftop penthouse
-        let pw = tw * 0.42;
-        let pd = td * 0.36;
-        meshes.add_box_centered(
-            MaterialId::Sidewalk,
-            MaterialId::Roof,
-            cx + rng.range_f32(-tw * 0.12, tw * 0.12),
-            PLOT_Y + h + 0.8,
-            cz + rng.range_f32(-td * 0.12, td * 0.12),
-            pw,
-            rng.range_f32(2.2, 4.2),
-            pd,
-            5.0,
-            5.0,
-            hex_rgb(0x9DA5AE),
-            hex_rgb(0x838B95),
-        );
+        meshes.add_box_centered(MaterialId::FacadeStucco, MaterialId::Roof, cx, PLOT_Y, cz, w, h, d, 7.5, 6.0, wall_c, hex_rgb(0x8C95A0));
+        meshes.add_window_facade_bands(cx - w * 0.5, cz - d * 0.5, cx + w * 0.5, cz + d * 0.5, PLOT_Y + 0.5, PLOT_Y + h, floor_h, rng.next_f32(), rng.next_f32());
+        meshes.add_neon_sign(cx, PLOT_Y + 4.2, cz + d * 0.5 + 0.25, w * 0.55, 1.45, 0, rng.range_usize(0, 8) as u8);
+        props.tanks.extend_from_slice(&[cx + w * 0.22, PLOT_Y + h, cz - d * 0.2, 1.15]);
         buildings += 1;
     }
 
-    push_tree(tree_instances, mx, PLOT_Y + 0.04, mz, 1.35, rng);
-    trees += 1;
-
-    (buildings, trees)
+    buildings
 }
 
+// =========================================================================
+// DISTRICT 4: KAMLA NEHRU RIDGE & SABZI MANDI
+// Rocky forest trails + ruins/Flagstaff Tower | bustling open-air market stalls
+// =========================================================================
 #[allow(clippy::too_many_arguments)]
-fn build_residential_block(
+fn build_kamla_nehru_ridge_block(
     meshes: &mut ChunkMeshSet,
-    tree_instances: &mut Vec<f32>,
+    props: &mut ChunkProps,
     rng: &mut Rng,
     px0: f32,
     pz0: f32,
     px1: f32,
     pz1: f32,
-) -> (u32, u32) {
-    let stucco_palette = [0xF4EAE0, 0xEED8C2, 0xDDE2D8, 0xF0E9DE];
-    let brick_palette = [0xCA8770, 0xBE7A66, 0xD49D83];
-    let roof_palette = [0xAE644E, 0x6E6764, 0x5B6F7D, 0x935C4C];
-
-    meshes.add_rect_xz(MaterialId::Grass, px0, pz0, px1, pz1, PLOT_Y, 13.0, hex_rgb(0xF0F5EA));
-
+    include_flagstaff: bool,
+) -> u32 {
+    meshes.add_rect_xz(MaterialId::Grass, px0, pz0, px1, pz1, PLOT_Y, 13.0, hex_rgb(0xD5E2C3));
     let mx = (px0 + px1) * 0.5;
-    meshes.add_rect_xz(MaterialId::Sidewalk, mx - 1.5, pz0, mx + 1.5, pz1, PLOT_Y + 0.025, 5.5, hex_rgb(0xEFEAE0));
+    let mz = (pz0 + pz1) * 0.5;
+
+    // Winding dusty ridge walking trail
+    meshes.add_rect_xz(MaterialId::Sidewalk, mx - 2.6, pz0, mx + 2.6, pz1, PLOT_Y + 0.025, 6.0, hex_rgb(0xC9B493));
+    meshes.add_rect_xz(MaterialId::Sidewalk, px0, mz - 2.2, px1, mz + 2.2, PLOT_Y + 0.025, 6.0, hex_rgb(0xC9B493));
+
+    // Elevated rocky mound plateau in center
+    meshes.add_prism(MaterialId::Grass, MaterialId::Grass, mx, PLOT_Y, mz, 28.0, 21.0, 4.2, 8, 10.0, hex_rgb(0xBFA886), hex_rgb(0xC9D9B5));
 
     let mut buildings = 0u32;
-    let mut trees = 0u32;
-
-    let cells_x = 2;
-    let cells_z = 3;
-    let cell_w = (px1 - px0 - 6.0) / cells_x as f32;
-    let cell_d = (pz1 - pz0 - 6.0) / cells_z as f32;
-
-    for ix in 0..cells_x {
-        for iz in 0..cells_z {
-            let sx0 = px0 + 3.0 + ix as f32 * cell_w + 2.5;
-            let sx1 = px0 + 3.0 + (ix + 1) as f32 * cell_w - 2.5;
-            let sz0 = pz0 + 3.0 + iz as f32 * cell_d + 2.5;
-            let sz1 = pz0 + 3.0 + (iz + 1) as f32 * cell_d - 2.5;
-
-            if rng.chance(0.22) {
-                push_tree(tree_instances, (sx0 + sx1) * 0.5, PLOT_Y, (sz0 + sz1) * 0.5, rng.range_f32(1.0, 1.45), rng);
-                trees += 1;
-                continue;
-            }
-
-            let w = (sx1 - sx0) * rng.range_f32(0.68, 0.90);
-            let d = (sz1 - sz0) * rng.range_f32(0.68, 0.90);
-            let cx = (sx0 + sx1) * 0.5;
-            let cz = (sz0 + sz1) * 0.5;
-            let floor_h = 3.4;
-            let stories = rng.range_usize(2, 4);
-            let h = stories as f32 * floor_h;
-
-            let use_brick = rng.chance(0.38);
-            let wall_mat = if use_brick { MaterialId::FacadeBrick } else { MaterialId::FacadeStucco };
-            let wall_c = hex_rgb(if use_brick { *rng.pick(&brick_palette) } else { *rng.pick(&stucco_palette) });
-            let roof_c = hex_rgb(*rng.pick(&roof_palette));
-
-            let x0 = cx - w * 0.5;
-            let x1 = cx + w * 0.5;
-            let z0 = cz - d * 0.5;
-            let z1 = cz + d * 0.5;
-
-            meshes.add_box_bounds(wall_mat, wall_mat, x0, PLOT_Y, z0, x1, PLOT_Y + h, z1, 6.8, 6.8, wall_c, shade_rgb(wall_c, 0.94));
-            meshes.add_window_facade_bands(x0, z0, x1, z1, PLOT_Y, PLOT_Y + h, floor_h, rng.next_f32(), rng.next_f32());
-
-            if rng.chance(0.65) {
-                meshes.add_gable_roof(MaterialId::Roof, wall_mat, x0 - 0.35, z0 - 0.35, x1 + 0.35, z1 + 0.35, PLOT_Y + h, rng.range_f32(2.6, 4.2), w >= d, roof_c, wall_c);
-            } else {
-                meshes.add_box_bounds(MaterialId::Sidewalk, MaterialId::Roof, x0 - 0.25, PLOT_Y + h, z0 - 0.25, x1 + 0.25, PLOT_Y + h + 0.55, z1 + 0.25, 5.0, 5.0, hex_rgb(0xF5F0E6), hex_rgb(0x9A9690));
-            }
-            buildings += 1;
-
-            if rng.chance(0.55) {
-                push_tree(
-                    tree_instances,
-                    if ix == 0 { sx0 - 1.2 } else { sx1 + 1.2 },
-                    PLOT_Y,
-                    cz + rng.range_f32(-4.0, 4.0),
-                    rng.range_f32(0.88, 1.28),
-                    rng,
-                );
-                trees += 1;
-            }
-        }
+    if include_flagstaff {
+        // Iconic 1828 Flagstaff Tower atop Kamla Nehru Ridge!
+        meshes.add_prism(MaterialId::FacadeStucco, MaterialId::Sidewalk, mx, PLOT_Y + 4.2, mz, 7.6, 7.1, 12.0, 10, 5.0, hex_rgb(0xE8D8BE), hex_rgb(0xCFC0A8));
+        meshes.add_prism(MaterialId::FacadeStucco, MaterialId::Roof, mx, PLOT_Y + 16.2, mz, 8.0, 8.0, 1.4, 10, 4.0, hex_rgb(0xF0E4CE), hex_rgb(0x9E917D));
+        buildings += 1;
+    } else {
+        // Weathered sandstone heritage ruin arches
+        meshes.add_box_centered(MaterialId::FacadeBrick, MaterialId::Sidewalk, mx - 4.5, PLOT_Y + 4.2, mz, 2.2, 6.5, 2.2, 4.0, 4.0, hex_rgb(0xB67D62), hex_rgb(0xC8A58D));
+        meshes.add_box_centered(MaterialId::FacadeBrick, MaterialId::Sidewalk, mx + 4.5, PLOT_Y + 4.2, mz, 2.2, 5.8, 2.2, 4.0, 4.0, hex_rgb(0xB67D62), hex_rgb(0xC8A58D));
+        meshes.add_box_centered(MaterialId::FacadeBrick, MaterialId::Sidewalk, mx, PLOT_Y + 9.2, mz, 11.4, 1.5, 2.4, 4.0, 4.0, hex_rgb(0xA67056), hex_rgb(0xC8A58D));
+        buildings += 1;
     }
 
-    (buildings, trees)
+    // Lush rocky boulders + dense forest canopy
+    for _ in 0..16 {
+        let rx = rng.range_f32(px0 + 5.0, px1 - 5.0);
+        let rz = rng.range_f32(pz0 + 5.0, pz1 - 5.0);
+        let dist = (rx - mx).hypot(rz - mz);
+        let ry = if dist < 21.0 { PLOT_Y + 4.2 } else { PLOT_Y };
+        props.rocks.extend_from_slice(&[rx, ry, rz, rng.range_f32(0.8, 2.1), rng.range_f32(0.0, std::f32::consts::TAU)]);
+    }
+    for _ in 0..22 {
+        let tx = rng.range_f32(px0 + 4.0, px1 - 4.0);
+        let tz = rng.range_f32(pz0 + 4.0, pz1 - 4.0);
+        let dist = (tx - mx).hypot(tz - mz);
+        if dist < 9.5 {
+            continue;
+        }
+        let ty = if dist < 21.0 { PLOT_Y + 4.2 } else { PLOT_Y };
+        push_tree(props, tx, ty, tz, rng.range_f32(1.05, 1.75), rng);
+    }
+
+    buildings
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_park_block(
+fn build_sabzi_mandi_block(
     meshes: &mut ChunkMeshSet,
-    tree_instances: &mut Vec<f32>,
+    props: &mut ChunkProps,
     rng: &mut Rng,
     px0: f32,
     pz0: f32,
     px1: f32,
     pz1: f32,
-) -> (u32, u32) {
-    meshes.add_rect_xz(MaterialId::Grass, px0, pz0, px1, pz1, PLOT_Y, 14.0, hex_rgb(0xE8F3E2));
+) -> u32 {
+    // Bustling open-air vegetable & spice market plaza
+    meshes.add_rect_xz(MaterialId::Sidewalk, px0, pz0, px1, pz1, PLOT_Y, 5.5, hex_rgb(0xCFC4B4));
 
     let mx = (px0 + px1) * 0.5;
     let mz = (pz0 + pz1) * 0.5;
 
-    meshes.add_rect_xz(MaterialId::Sidewalk, mx - 2.4, pz0, mx + 2.4, pz1, PLOT_Y + 0.025, 5.5, hex_rgb(0xEFEAE0));
-    meshes.add_rect_xz(MaterialId::Sidewalk, px0, mz - 2.4, px1, mz + 2.4, PLOT_Y + 0.025, 5.5, hex_rgb(0xEFEAE0));
-    meshes.add_prism(MaterialId::Sidewalk, MaterialId::Sidewalk, mx, PLOT_Y + 0.025, mz, 11.2, 11.2, 0.08, 8, 5.5, hex_rgb(0xC9C4BA), hex_rgb(0xEDE8DF));
-
-    // Fountain basin + reflective water disk + tiered spire
-    meshes.add_prism(MaterialId::Sidewalk, MaterialId::Sidewalk, mx, PLOT_Y + 0.105, mz, 5.2, 5.4, 0.65, 8, 4.0, hex_rgb(0xC8C4BC), hex_rgb(0xDEDAD2));
-    meshes.add_prism(MaterialId::Water, MaterialId::Water, mx, PLOT_Y + 0.145, mz, 4.45, 4.45, 0.52, 8, 3.5, hex_rgb(0xFFFFFF), hex_rgb(0xFFFFFF));
-    meshes.add_prism(MaterialId::Sidewalk, MaterialId::Sidewalk, mx, PLOT_Y + 0.665, mz, 1.0, 0.7, 2.2, 6, 3.0, hex_rgb(0xD8D4CC), hex_rgb(0xE6E2DA));
-    meshes.add_prism(MaterialId::Sidewalk, MaterialId::Water, mx, PLOT_Y + 2.865, mz, 1.7, 1.9, 0.35, 8, 3.0, hex_rgb(0xD2CEC6), hex_rgb(0xFFFFFF));
-
-    let mut trees = 0u32;
-    let quads = [
-        (px0 + 4.5, pz0 + 4.5, mx - 8.5, mz - 8.5),
-        (mx + 8.5, pz0 + 4.5, px1 - 4.5, mz - 8.5),
-        (px0 + 4.5, mz + 8.5, mx - 8.5, pz1 - 4.5),
-        (mx + 8.5, mz + 8.5, px1 - 4.5, pz1 - 4.5),
-    ];
-    for &(qx0, qz0, qx1, qz1) in &quads {
-        let count = rng.range_usize(4, 7);
-        for _ in 0..count {
-            let tx = rng.range_f32(qx0, qx1);
-            let tz = rng.range_f32(qz0, qz1);
-            push_tree(tree_instances, tx, PLOT_Y, tz, rng.range_f32(0.95, 1.65), rng);
-            trees += 1;
+    // 4 neat rows of colorful open-air tarp market stalls & hanging warm bulbs (instanced!)
+    for row in 0..4 {
+        let sz = pz0 + 10.5 + row as f32 * 18.5;
+        let rot = if row % 2 == 0 { 0.0 } else { std::f32::consts::PI };
+        let mut sx = px0 + 8.0;
+        while sx < px1 - 6.0 {
+            props.stalls.extend_from_slice(&[sx, PLOT_Y, sz, rot, rng.next_f32()]);
+            sx += 8.6;
         }
     }
 
-    (0, trees)
+    // Corner market shed + glowing "SABZI MANDI / DHABA" neon sign
+    meshes.add_box_centered(MaterialId::FacadeStucco, MaterialId::Roof, mx, PLOT_Y, pz0 + 5.0, 26.0, 4.4, 7.5, 5.0, 5.0, hex_rgb(0xE8D8BE), hex_rgb(0xB35A43));
+    meshes.add_neon_sign(mx, PLOT_Y + 4.9, pz0 + 9.0, 8.8, 1.65, 0, 5);
+
+    // Extra glowing chai & momo carts down central aisle
+    props.carts.extend_from_slice(&[mx - 12.0, PLOT_Y, mz, std::f32::consts::FRAC_PI_2, rng.next_f32()]);
+    props.carts.extend_from_slice(&[mx + 12.0, PLOT_Y, mz, -std::f32::consts::FRAC_PI_2, rng.next_f32()]);
+
+    1
 }

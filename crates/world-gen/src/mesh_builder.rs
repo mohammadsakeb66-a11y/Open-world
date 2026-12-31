@@ -11,10 +11,11 @@ pub enum MaterialId {
     Roof = 6,
     GlassWindow = 7,
     Water = 8,
+    NeonSign = 9,
 }
 
 impl MaterialId {
-    pub const COUNT: usize = 9;
+    pub const COUNT: usize = 10;
 }
 
 /// Convert a single sRGB channel [0, 1] into linear color space for Three.js PBR rendering.
@@ -205,6 +206,7 @@ impl ChunkMeshSet {
                 6 => (600, 900),   // Roof
                 7 => (1200, 1800), // GlassWindow
                 8 => (80, 120),    // Water
+                9 => (240, 360),   // NeonSign
                 _ => (64, 96),
             };
             groups.push(MaterialMesh::with_capacity(v, i));
@@ -747,5 +749,274 @@ impl ChunkMeshSet {
             floor_idx += 1;
             y += floor_h;
         }
+    }
+
+    /// Add a single neon signboard mapped to cell `(col, row)` of the 4x2 Hindi/English atlas.
+    /// `facing`: 0 = +Z, 1 = -Z, 2 = +X, 3 = -X.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_neon_sign(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        cz: f32,
+        width: f32,
+        height: f32,
+        facing: u8,
+        atlas_index: u8,
+    ) {
+        let col = (atlas_index % 4) as f32;
+        let row = ((atlas_index / 4) % 2) as f32;
+        let pad = 0.01;
+        let u0 = col * 0.25 + pad;
+        let u1 = (col + 1.0) * 0.25 - pad;
+        let v1 = 1.0 - (row * 0.5 + pad);
+        let v0 = 1.0 - ((row + 1.0) * 0.5 - pad);
+
+        let hw = width * 0.5;
+        let hh = height * 0.5;
+        let white = [1.0, 1.0, 1.0];
+        let mesh = self.group_mut(MaterialId::NeonSign);
+
+        match facing {
+            0 => mesh.add_quad_oriented(
+                [cx - hw, cy + hh, cz],
+                [cx - hw, cy - hh, cz],
+                [cx + hw, cy - hh, cz],
+                [cx + hw, cy + hh, cz],
+                [u0, v1],
+                [u0, v0],
+                [u1, v0],
+                [u1, v1],
+                [0.0, 0.0, 1.0],
+                white,
+            ),
+            1 => mesh.add_quad_oriented(
+                [cx + hw, cy + hh, cz],
+                [cx + hw, cy - hh, cz],
+                [cx - hw, cy - hh, cz],
+                [cx - hw, cy + hh, cz],
+                [u0, v1],
+                [u0, v0],
+                [u1, v0],
+                [u1, v1],
+                [0.0, 0.0, -1.0],
+                white,
+            ),
+            2 => mesh.add_quad_oriented(
+                [cx, cy + hh, cz + hw],
+                [cx, cy - hh, cz + hw],
+                [cx, cy - hh, cz - hw],
+                [cx, cy + hh, cz - hw],
+                [u0, v1],
+                [u0, v0],
+                [u1, v0],
+                [u1, v1],
+                [1.0, 0.0, 0.0],
+                white,
+            ),
+            _ => mesh.add_quad_oriented(
+                [cx, cy + hh, cz - hw],
+                [cx, cy - hh, cz - hw],
+                [cx, cy - hh, cz + hw],
+                [cx, cy + hh, cz + hw],
+                [u0, v1],
+                [u0, v0],
+                [u1, v0],
+                [u1, v1],
+                [-1.0, 0.0, 0.0],
+                white,
+            ),
+        }
+    }
+
+    /// Add a Delhi Metro Y-shaped concrete viaduct pillar spanning from `base_y` up to `deck_y`.
+    pub fn add_metro_y_pillar(&mut self, cx: f32, cz: f32, base_y: f32, deck_y: f32) {
+        let concrete = hex_rgb(0xCBC7C0);
+        let dark_concrete = hex_rgb(0xA4A099);
+        let shaft_top = base_y + (deck_y - base_y) * 0.56;
+
+        // Concrete plinth base
+        self.add_box_centered(
+            MaterialId::Sidewalk,
+            MaterialId::Sidewalk,
+            cx,
+            base_y,
+            cz,
+            3.6,
+            0.9,
+            2.4,
+            4.0,
+            4.0,
+            dark_concrete,
+            concrete,
+        );
+        // Central vertical shaft
+        self.add_box_centered(
+            MaterialId::Sidewalk,
+            MaterialId::Sidewalk,
+            cx,
+            base_y + 0.9,
+            cz,
+            2.4,
+            shaft_top - (base_y + 0.9),
+            1.9,
+            4.5,
+            4.5,
+            concrete,
+            concrete,
+        );
+        // Two flared Y-arms supporting the elevated viaduct girder (spanning along Z)
+        let arm_h = deck_y - shaft_top;
+        let mesh = self.group_mut(MaterialId::Sidewalk);
+        let half_x = 1.1;
+        let inner_z = 0.95;
+        let outer_z = 4.6;
+        let z_spread = 1.45;
+
+        // North arm (-Z) & South arm (+Z) as sturdy canted rectangular struts
+        for &dir in &[-1.0f32, 1.0f32] {
+            let zb0: f32 = 0.0;
+            let zb1 = dir * inner_z;
+            let zt0 = dir * (outer_z - z_spread);
+            let zt1 = dir * outer_z;
+            let (nb0, nb1) = (cz + zb0.min(zb1), cz + zb0.max(zb1));
+            let (nt0, nt1) = (cz + zt0.min(zt1), cz + zt0.max(zt1));
+            let x0 = cx - half_x;
+            let x1 = cx + half_x;
+            let yb = shaft_top - 0.15;
+            let yt = deck_y;
+
+            // +X face
+            mesh.add_quad_oriented(
+                [x1, yt, nt1], [x1, yb, nb1], [x1, yb, nb0], [x1, yt, nt0],
+                [0.0, 1.0], [0.0, 0.0], [0.5, 0.0], [0.5, 1.0],
+                [1.0, 0.0, 0.0],
+                shade_rgb(concrete, 0.96),
+            );
+            // -X face
+            mesh.add_quad_oriented(
+                [x0, yt, nt0], [x0, yb, nb0], [x0, yb, nb1], [x0, yt, nt1],
+                [0.0, 1.0], [0.0, 0.0], [0.5, 0.0], [0.5, 1.0],
+                [-1.0, 0.0, 0.0],
+                shade_rgb(concrete, 0.90),
+            );
+            // Outer sloped face
+            let ez = if dir > 0.0 { nt1 } else { nt0 };
+            let bz = if dir > 0.0 { nb1 } else { nb0 };
+            mesh.add_quad_oriented(
+                [x0, yt, ez], [x0, yb, bz], [x1, yb, bz], [x1, yt, ez],
+                [0.0, 1.0], [0.0, 0.0], [0.6, 0.0], [0.6, 1.0],
+                [0.0, -0.35, dir],
+                dark_concrete,
+            );
+            // Inner sloped face
+            let izt = if dir > 0.0 { nt0 } else { nt1 };
+            let izb = if dir > 0.0 { nb0 } else { nb1 };
+            mesh.add_quad_oriented(
+                [x1, yt, izt], [x1, yb, izb], [x0, yb, izb], [x0, yt, izt],
+                [0.0, 1.0], [0.0, 0.0], [0.6, 0.0], [0.6, 1.0],
+                [0.0, 0.5, -dir],
+                concrete,
+            );
+        }
+        let _ = arm_h;
+    }
+
+    /// Low brick/stone college perimeter wall topped with rhythmic iron grille pickets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_boundary_wall(
+        &mut self,
+        x0: f32,
+        z0: f32,
+        x1: f32,
+        z1: f32,
+        base_y: f32,
+        wall_mat: MaterialId,
+        wall_color: [f32; 3],
+    ) {
+        let len_x = (x1 - x0).abs();
+        let len_z = (z1 - z0).abs();
+        let along_x = len_x >= len_z;
+        let thick = 0.42;
+        let low_h = 1.15;
+        let iron_c = hex_rgb(0x282E35);
+        let cap_c = hex_rgb(0xF0ECE4);
+
+        if along_x {
+            let cz = (z0 + z1) * 0.5;
+            let sx0 = x0.min(x1);
+            let sx1 = x0.max(x1);
+            self.add_box_bounds(wall_mat, MaterialId::Sidewalk, sx0, base_y, cz - thick * 0.5, sx1, base_y + low_h, cz + thick * 0.5, 4.5, 4.0, wall_color, cap_c);
+            // Top iron rail
+            self.add_box_bounds(MaterialId::Roof, MaterialId::Roof, sx0, base_y + 2.25, cz - 0.08, sx1, base_y + 2.38, cz + 0.08, 4.0, 4.0, iron_c, iron_c);
+            // Periodic stone piers
+            let mut x = sx0;
+            while x <= sx1 + 0.05 {
+                self.add_box_centered(wall_mat, MaterialId::Sidewalk, x.min(sx1), base_y, cz, 0.72, 2.55, 0.72, 3.0, 3.0, wall_color, cap_c);
+                x += 8.5;
+            }
+        } else {
+            let cx = (x0 + x1) * 0.5;
+            let sz0 = z0.min(z1);
+            let sz1 = z0.max(z1);
+            self.add_box_bounds(wall_mat, MaterialId::Sidewalk, cx - thick * 0.5, base_y, sz0, cx + thick * 0.5, base_y + low_h, sz1, 4.5, 4.0, wall_color, cap_c);
+            self.add_box_bounds(MaterialId::Roof, MaterialId::Roof, cx - 0.08, base_y + 2.25, sz0, cx + 0.08, base_y + 2.38, sz1, 4.0, 4.0, iron_c, iron_c);
+            let mut z = sz0;
+            while z <= sz1 + 0.05 {
+                self.add_box_centered(wall_mat, MaterialId::Sidewalk, cx, base_y, z.min(sz1), 0.72, 2.55, 0.72, 3.0, 3.0, wall_color, cap_c);
+                z += 8.5;
+            }
+        }
+    }
+
+    /// Flat sloped flyover ramp oriented along X axis.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_flyover_ramp_x(
+        &mut self,
+        x0: f32,
+        x1: f32,
+        z0: f32,
+        z1: f32,
+        y0: f32,
+        y1: f32,
+    ) {
+        let asphalt_c = hex_rgb(0xECEEF0);
+        let concrete_c = hex_rgb(0xC8C4BC);
+        let inv = 1.0 / 10.0;
+        let amesh = self.group_mut(MaterialId::Asphalt);
+        amesh.add_quad_oriented(
+            [x0, y0, z0], [x0, y0, z1], [x1, y1, z1], [x1, y1, z0],
+            [x0 * inv, z0 * inv], [x0 * inv, z1 * inv], [x1 * inv, z1 * inv], [x1 * inv, z0 * inv],
+            [-(y1 - y0), x1 - x0, 0.0],
+            asphalt_c,
+        );
+        let cmesh = self.group_mut(MaterialId::Sidewalk);
+        // Side retaining walls
+        cmesh.add_quad_oriented(
+            [x0, y0, z1], [x0, 0.0, z1], [x1, 0.0, z1], [x1, y1, z1],
+            [0.0, 0.0], [0.0, 0.0], [2.0, 0.0], [2.0, 1.0],
+            [0.0, 0.0, 1.0],
+            concrete_c,
+        );
+        cmesh.add_quad_oriented(
+            [x1, y1, z0], [x1, 0.0, z0], [x0, 0.0, z0], [x0, y0, z0],
+            [2.0, 1.0], [2.0, 0.0], [0.0, 0.0], [0.0, 0.0],
+            [0.0, 0.0, -1.0],
+            shade_rgb(concrete_c, 0.90),
+        );
+        // Side concrete parapet lips
+        let p_h = 0.85;
+        cmesh.add_quad_oriented(
+            [x0, y0 + p_h, z1], [x0, y0, z1], [x1, y1, z1], [x1, y1 + p_h, z1],
+            [0.0, 0.2], [0.0, 0.0], [2.0, 0.0], [2.0, 0.2],
+            [0.0, 0.0, 1.0],
+            hex_rgb(0xDAD6CE),
+        );
+        cmesh.add_quad_oriented(
+            [x1, y1 + p_h, z0], [x1, y1, z0], [x0, y0, z0], [x0, y0 + p_h, z0],
+            [2.0, 0.2], [2.0, 0.0], [0.0, 0.0], [0.0, 0.2],
+            [0.0, 0.0, -1.0],
+            hex_rgb(0xD0CCC4),
+        );
     }
 }

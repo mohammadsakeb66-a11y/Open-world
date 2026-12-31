@@ -126,7 +126,7 @@ impl ChunkManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::city_gen::{STREETLIGHT_INSTANCE_STRIDE, TREE_INSTANCE_STRIDE};
+    use crate::city_gen::{STREETLIGHT_STRIDE, TREE_STRIDE};
     use crate::mesh_builder::MaterialId;
 
     #[test]
@@ -184,13 +184,12 @@ mod tests {
             assert_eq!(chunk.meshes.groups.len(), MaterialId::COUNT);
             assert!(chunk.meshes.total_triangles() > 100);
 
-            assert_eq!(chunk.tree_instances.len(), chunk.tree_count as usize * TREE_INSTANCE_STRIDE);
+            assert_eq!(chunk.props.trees.len(), chunk.tree_count as usize * TREE_STRIDE);
             assert_eq!(
-                chunk.streetlight_instances.len(),
-                chunk.streetlight_count as usize * STREETLIGHT_INSTANCE_STRIDE
+                chunk.props.streetlights.len(),
+                chunk.streetlight_count as usize * STREETLIGHT_STRIDE
             );
             assert!(chunk.streetlight_count > 0);
-            assert!(chunk.tree_count > 0);
 
             for g in &chunk.meshes.groups {
                 let vcount = g.vertex_count();

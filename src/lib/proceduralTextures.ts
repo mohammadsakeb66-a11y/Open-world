@@ -505,12 +505,133 @@ function getOrBuildRawAtlas(isMobile: boolean): RawAtlasCache {
   return built;
 }
 
+/**
+ * Generates a vibrant 4x2 glowing Hindi/English Neon Signboard Atlas (1024x512)
+ * for Kamla Nagar Market, North Campus gates, Vishwavidyalaya Metro, and Sabzi Mandi.
+ */
+function buildNeonSignAtlasCanvas(): { map: HTMLCanvasElement; emissive: HTMLCanvasElement } {
+  const w = 1024;
+  const h = 512;
+  const [mapCanvas, ctx] = createCanvas(w);
+  mapCanvas.width = w;
+  mapCanvas.height = h;
+  const [emCanvas, eCtx] = createCanvas(w);
+  emCanvas.width = w;
+  emCanvas.height = h;
+
+  const signs: Array<{ bg: string; border: string; hi: string; en: string; color: string }> = [
+    { bg: "#221018", border: "#ff9e3d", hi: "चाय • स्नैक्स", en: "CHAI TAPRI", color: "#ffc46b" },
+    { bg: "#101b2a", border: "#3be3ff", hi: "मॉमोज़ • चाऊमीन", en: "KAMLA MOMOS", color: "#7bf0ff" },
+    { bg: "#1c1010", border: "#ffd369", hi: "दिल्ली विश्वविद्यालय", en: "NORTH CAMPUS", color: "#ffe79e" },
+    { bg: "#122119", border: "#4cff91", hi: "किताबें • स्टेशनरी", en: "DU BOOKS", color: "#8fffba" },
+    { bg: "#0d1f3a", border: "#ffca28", hi: "विश्वविद्यालय मेट्रो", en: "METRO • YELLOW LINE", color: "#7fd4ff" },
+    { bg: "#2b1218", border: "#ff4f7b", hi: "सब्ज़ी मंडी • ढाबा", en: "SABZI MANDI", color: "#ff9eb5" },
+    { bg: "#1b142c", border: "#c77dff", hi: "जूस • शेक कॉर्नर", en: "JUICE CORNER", color: "#e4baff" },
+    { bg: "#251a10", border: "#ffab40", hi: "बेकरी • कॉफ़ी", en: "OLD MARKET", color: "#ffd580" },
+  ];
+
+  const cw = w / 4;
+  const ch = h / 2;
+
+  ctx.fillStyle = "#111";
+  ctx.fillRect(0, 0, w, h);
+  eCtx.fillStyle = "#000";
+  eCtx.fillRect(0, 0, w, h);
+
+  signs.forEach((s, i) => {
+    const col = i % 4;
+    const row = Math.floor(i / 4);
+    const x = col * cw;
+    const y = row * ch;
+
+    for (const [target, isEm] of [[ctx, false], [eCtx, true]] as const) {
+      target.save();
+      target.fillStyle = isEm ? "#0d0a0c" : s.bg;
+      target.fillRect(x + 8, y + 8, cw - 16, ch - 16);
+
+      // Glowing outer neon border
+      target.strokeStyle = s.border;
+      target.lineWidth = isEm ? 8 : 6;
+      target.strokeRect(x + 14, y + 14, cw - 28, ch - 28);
+
+      target.textAlign = "center";
+      target.textBaseline = "middle";
+      target.shadowColor = s.border;
+      target.shadowBlur = isEm ? 14 : 6;
+
+      target.fillStyle = s.color;
+      target.font = "700 32px sans-serif";
+      target.fillText(s.hi, x + cw * 0.5, y + ch * 0.37);
+
+      target.fillStyle = "#ffffff";
+      target.font = "700 22px sans-serif";
+      target.fillText(s.en, x + cw * 0.5, y + ch * 0.68);
+      target.restore();
+    }
+  });
+
+  return { map: mapCanvas, emissive: emCanvas };
+}
+
+/** Weathered roadside poster / DU student election graffiti texture. */
+function buildPosterCanvas(): HTMLCanvasElement {
+  const [canvas, ctx] = createCanvas(256);
+  ctx.fillStyle = "#e7dcc5";
+  ctx.fillRect(0, 0, 256, 256);
+
+  // Subtle grime border
+  ctx.strokeStyle = "#8a785f";
+  ctx.lineWidth = 10;
+  ctx.strokeRect(6, 6, 244, 244);
+
+  // Vintage painted poster bands
+  ctx.fillStyle = "#c84630";
+  ctx.fillRect(16, 16, 224, 68);
+  ctx.fillStyle = "#ffd166";
+  ctx.font = "700 30px sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("DU FEST", 128, 59);
+
+  ctx.fillStyle = "#264653";
+  ctx.fillRect(16, 98, 224, 62);
+  ctx.fillStyle = "#f4f1de";
+  ctx.font = "700 24px sans-serif";
+  ctx.fillText("NORTH CAMPUS", 128, 137);
+
+  ctx.fillStyle = "#e9a23b";
+  ctx.fillRect(16, 174, 224, 66);
+  ctx.fillStyle = "#1d1a16";
+  ctx.font = "700 22px sans-serif";
+  ctx.fillText("चाय • संगीत • कला", 128, 214);
+
+  return canvas;
+}
+
+let neonAtlasCache: { map: HTMLCanvasElement; emissive: HTMLCanvasElement } | null = null;
+let posterCanvasCache: HTMLCanvasElement | null = null;
+
 export interface WorldMaterialSet {
+  /** Indexed directly by Rust `MaterialId` (0..=9). */
   chunkMaterials: THREE.MeshStandardMaterial[];
   treeTrunkMaterial: THREE.MeshStandardMaterial;
   treeFoliageMaterial: THREE.MeshStandardMaterial;
   lampPoleMaterial: THREE.MeshStandardMaterial;
   lampBulbMaterial: THREE.MeshStandardMaterial;
+  autoMaterial: THREE.MeshStandardMaterial;
+  bikeMaterial: THREE.MeshStandardMaterial;
+  cartMaterial: THREE.MeshStandardMaterial;
+  cartBulbMaterial: THREE.MeshStandardMaterial;
+  poleMaterial: THREE.MeshStandardMaterial;
+  tankMaterial: THREE.MeshStandardMaterial;
+  barrierMaterial: THREE.MeshStandardMaterial;
+  stallMaterial: THREE.MeshStandardMaterial;
+  busStopMaterial: THREE.MeshStandardMaterial;
+  rockMaterial: THREE.MeshStandardMaterial;
+  acMaterial: THREE.MeshStandardMaterial;
+  posterMaterial: THREE.MeshStandardMaterial;
+  metroLightMaterial: THREE.MeshStandardMaterial;
+  neonSignMaterial: THREE.MeshStandardMaterial;
+  glassMaterial: THREE.MeshStandardMaterial;
   dispose: () => void;
 }
 
@@ -520,6 +641,9 @@ export function createWorldMaterialSet(
 ): WorldMaterialSet {
   const anisotropy = Math.min(isMobile ? 4 : 8, renderer.capabilities.getMaxAnisotropy());
   const raw = getOrBuildRawAtlas(isMobile);
+
+  if (!neonAtlasCache) neonAtlasCache = buildNeonSignAtlasCanvas();
+  if (!posterCanvasCache) posterCanvasCache = buildPosterCanvas();
 
   const textures: THREE.Texture[] = [];
   const materials: THREE.Material[] = [];
@@ -612,6 +736,24 @@ export function createWorldMaterialSet(
     normalScale: new THREE.Vector2(0.45, 0.45),
   });
 
+  const neonMap = makeTexture(neonAtlasCache.map, THREE.SRGBColorSpace, anisotropy);
+  const neonEmis = makeTexture(neonAtlasCache.emissive, THREE.SRGBColorSpace, anisotropy);
+  neonMap.wrapS = THREE.ClampToEdgeWrapping;
+  neonMap.wrapT = THREE.ClampToEdgeWrapping;
+  neonEmis.wrapS = THREE.ClampToEdgeWrapping;
+  neonEmis.wrapT = THREE.ClampToEdgeWrapping;
+  textures.push(neonMap, neonEmis);
+
+  const neonSignMat = new THREE.MeshStandardMaterial({
+    map: neonMap,
+    emissive: new THREE.Color(0xffffff),
+    emissiveMap: neonEmis,
+    emissiveIntensity: 2.2,
+    roughness: 0.35,
+    metalness: 0.1,
+    toneMapped: false,
+  });
+
   const treeTrunkMaterial = new THREE.MeshStandardMaterial({
     ...bindTriple(raw.bark),
     roughness: 1.0,
@@ -630,13 +772,102 @@ export function createWorldMaterialSet(
     color: 0x3b424c,
     roughness: 0.42,
     metalness: 0.78,
-    envMapIntensity: 1.1,
   });
 
   const lampBulbMaterial = new THREE.MeshStandardMaterial({
-    color: 0xfff4d6,
-    emissive: new THREE.Color(0xffc76e),
-    emissiveIntensity: 3.6,
+    color: 0xffe4aa,
+    emissive: new THREE.Color(0xff9429), // deep sodium-vapor orange!
+    emissiveIntensity: 3.4,
+    roughness: 0.2,
+    metalness: 0.0,
+    toneMapped: false,
+  });
+
+  const autoMaterial = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.45,
+    metalness: 0.35,
+  });
+
+  const bikeMaterial = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.38,
+    metalness: 0.65,
+  });
+
+  const cartMaterial = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.82,
+    metalness: 0.08,
+  });
+
+  const cartBulbMaterial = new THREE.MeshStandardMaterial({
+    color: 0xfff0c2,
+    emissive: new THREE.Color(0xffaa3b),
+    emissiveIntensity: 3.2,
+    roughness: 0.2,
+    metalness: 0.0,
+    toneMapped: false,
+  });
+
+  const poleMaterial = new THREE.MeshStandardMaterial({
+    color: 0x8e8a82,
+    roughness: 0.9,
+    metalness: 0.05,
+  });
+
+  const tankMaterial = new THREE.MeshStandardMaterial({
+    color: 0x262c34,
+    roughness: 0.62,
+    metalness: 0.18,
+  });
+
+  const barrierMaterial = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.86,
+    metalness: 0.06,
+  });
+
+  const stallMaterial = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.78,
+    metalness: 0.04,
+  });
+
+  const busStopMaterial = new THREE.MeshStandardMaterial({
+    color: 0x3b6594,
+    roughness: 0.38,
+    metalness: 0.6,
+  });
+
+  const rockMaterial = new THREE.MeshStandardMaterial({
+    color: 0x7e6d5d,
+    roughness: 0.95,
+    metalness: 0.02,
+  });
+
+  const acMaterial = new THREE.MeshStandardMaterial({
+    color: 0xd9d7d0,
+    roughness: 0.55,
+    metalness: 0.25,
+  });
+
+  const posterTex = makeTexture(posterCanvasCache, THREE.SRGBColorSpace, anisotropy);
+  posterTex.wrapS = THREE.ClampToEdgeWrapping;
+  posterTex.wrapT = THREE.ClampToEdgeWrapping;
+  textures.push(posterTex);
+
+  const posterMaterial = new THREE.MeshStandardMaterial({
+    map: posterTex,
+    roughness: 0.85,
+    metalness: 0.0,
+    side: THREE.DoubleSide,
+  });
+
+  const metroLightMaterial = new THREE.MeshStandardMaterial({
+    color: 0xe6f6ff,
+    emissive: new THREE.Color(0x6fd8ff),
+    emissiveIntensity: 3.1,
     roughness: 0.2,
     metalness: 0.0,
     toneMapped: false,
@@ -652,6 +883,7 @@ export function createWorldMaterialSet(
     roofMat,
     glassMat,
     waterMat,
+    neonSignMat,
   ];
 
   materials.push(
@@ -659,7 +891,20 @@ export function createWorldMaterialSet(
     treeTrunkMaterial,
     treeFoliageMaterial,
     lampPoleMaterial,
-    lampBulbMaterial
+    lampBulbMaterial,
+    autoMaterial,
+    bikeMaterial,
+    cartMaterial,
+    cartBulbMaterial,
+    poleMaterial,
+    tankMaterial,
+    barrierMaterial,
+    stallMaterial,
+    busStopMaterial,
+    rockMaterial,
+    acMaterial,
+    posterMaterial,
+    metroLightMaterial
   );
 
   return {
@@ -668,6 +913,21 @@ export function createWorldMaterialSet(
     treeFoliageMaterial,
     lampPoleMaterial,
     lampBulbMaterial,
+    autoMaterial,
+    bikeMaterial,
+    cartMaterial,
+    cartBulbMaterial,
+    poleMaterial,
+    tankMaterial,
+    barrierMaterial,
+    stallMaterial,
+    busStopMaterial,
+    rockMaterial,
+    acMaterial,
+    posterMaterial,
+    metroLightMaterial,
+    neonSignMaterial: neonSignMat,
+    glassMaterial: glassMat,
     dispose: () => {
       textures.forEach((t) => t.dispose());
       materials.forEach((m) => m.dispose());

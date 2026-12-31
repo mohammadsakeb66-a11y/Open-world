@@ -10,34 +10,108 @@ import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { loadWorldGenWasm } from "@/lib/wasm";
 import { createWorldMaterialSet } from "@/lib/proceduralTextures";
 import {
+  createAcUnitGeometry,
+  createAutoRickshawGeometry,
+  createBarrierGeometry,
+  createBikeGeometry,
+  createBusStopGeometry,
+  createChaiCartGeometry,
+  createHangingBulbGeometry,
   createLightConeGeometry,
+  createMarketStallGeometry,
+  createMetroLightGeometry,
+  createPosterGeometry,
+  createRidgeRockGeometry,
   createStreetlightBulbGeometry,
   createStreetlightPoleGeometry,
   createTreeFoliageGeometry,
   createTreeTrunkGeometry,
+  createUtilityPoleGeometry,
+  createWaterTankGeometry,
 } from "@/lib/instancedGeometries";
 import {
   CinematicColorGradeShader,
+  createAtmosphereState,
   createGoldenHourSkyMaterial,
   createLightConeMaterial,
   createSunShaftMaterial,
+  evaluateAtmosphere,
   GOLDEN_HOUR_SUN_DIR,
   HORIZON_HAZE_HEX,
+  targetPhaseForMode,
+  type TimeMode,
 } from "@/lib/shaders";
 import type { WasmChunkManager } from "@/wasm/world_gen";
 
 const CHUNK_SIZE = 200;
 const WORLD_SEED = 20261231;
-const MAX_TREE_INSTANCES = 1400;
-const MAX_LIGHT_INSTANCES = 420;
 
-const INITIAL_SPAWN = {
-  x: 118,
-  y: 38,
-  z: 168,
-  yaw: 0.62,
-  pitch: -0.22,
+// Generous fixed capacities for global InstancedMesh batches (1 draw call each!)
+const CAPS = {
+  trees: 1400,
+  lights: 320,
+  autos: 420,
+  bikes: 520,
+  carts: 220,
+  poles: 180,
+  tanks: 500,
+  barriers: 420,
+  stalls: 320,
+  busStops: 80,
+  rocks: 420,
+  acUnits: 420,
+  posters: 120,
+  metroLights: 180,
 };
+
+interface SpawnPreset {
+  label: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  pitch: number;
+}
+
+const ZONES: Record<string, SpawnPreset> = {
+  campus: { label: "North Campus", x: 102, y: 26, z: 118, yaw: 0.42, pitch: -0.18 },
+  market: { label: "Kamla Nagar", x: 252, y: 18, z: 114, yaw: 0.65, pitch: -0.14 },
+  metro: { label: "Metro", x: 148, y: 24, z: -48, yaw: 0.92, pitch: -0.16 },
+  ridge: { label: "Ridge & Mandi", x: -96, y: 28, z: 146, yaw: 0.35, pitch: -0.20 },
+};
+
+const INITIAL_SPAWN = ZONES.campus;
+
+const FOLIAGE_PALETTE = [
+  new THREE.Color(0x3a6935),
+  new THREE.Color(0x47793a),
+  new THREE.Color(0x557d36),
+  new THREE.Color(0x698238),
+  new THREE.Color(0x828436),
+  new THREE.Color(0x9b7433),
+];
+
+const STALL_TARP_PALETTE = [
+  new THREE.Color(0xd64933),
+  new THREE.Color(0x2a75bb),
+  new THREE.Color(0xe6a127),
+  new THREE.Color(0x2e8b57),
+  new THREE.Color(0xb83b70),
+];
+
+const BIKE_PALETTE = [
+  new THREE.Color(0x22272e),
+  new THREE.Color(0xa6312a),
+  new THREE.Color(0x2a548a),
+  new THREE.Color(0x7c848e),
+  new THREE.Color(0xc9b48d),
+];
+
+const AUTO_PALETTE = [
+  new THREE.Color(0x2d7d46), // classic Delhi CNG green
+  new THREE.Color(0xe5b82e), // yellow roof accent
+  new THREE.Color(0x276e3e),
+];
 
 interface ChunkCellView {
   cx: number;
@@ -56,7 +130,7 @@ interface HudState {
   loadedCount: number;
   buildings: number;
   trees: number;
-  streetlights: number;
+  propsTotal: number;
   triangles: number;
   drawCalls: number;
   fps: number;
@@ -64,17 +138,18 @@ interface HudState {
   cells: ChunkCellView[];
 }
 
-interface LoadedChunkEntry {
+interface ChunkRawCache {
   cx: number;
   cz: number;
-  group: THREE.Group;
-  geometries: THREE.BufferGeometry[];
-  trees: Float32Array;
-  streetlights: Float32Array;
+  positions: Float32Array[];
+  normals: Float32Array[];
+  uvs: Float32Array[];
+  colors: Float32Array[];
+  indices: Uint32Array[];
+  props: Float32Array[];
   district: string;
   buildings: number;
   treeCount: number;
-  streetlightCount: number;
   triangles: number;
 }
 
@@ -102,41 +177,96 @@ function createChunkBorderLines(): THREE.LineSegments {
   return new THREE.LineSegments(geo, mat);
 }
 
-/**
- * Rich sunlit foliage palette for per-instance tinting on golden-hour tree canopies.
- */
-const FOLIAGE_PALETTE = [
-  new THREE.Color(0x3f6e3a),
-  new THREE.Color(0x4c7e3f),
-  new THREE.Color(0x5c853c),
-  new THREE.Color(0x708b3f),
-  new THREE.Color(0x888f3b),
-  new THREE.Color(0xa67c39), // subtle warm golden-hour autumn accent
-];
+/** Merge a single material slot's chunk-local buffers into ONE world-space BufferGeometry (1 draw call!). */
+function mergeMaterialAcrossChunks(
+  chunks: Map<string, ChunkRawCache>,
+  matId: number
+): THREE.BufferGeometry | null {
+  let totalVerts = 0;
+  let totalIndices = 0;
+  chunks.forEach((c) => {
+    const idx = c.indices[matId];
+    if (idx && idx.length > 0) {
+      totalVerts += c.positions[matId].length / 3;
+      totalIndices += idx.length;
+    }
+  });
+  if (totalIndices === 0) return null;
+
+  const posOut = new Float32Array(totalVerts * 3);
+  const normOut = new Float32Array(totalVerts * 3);
+  const uvOut = new Float32Array(totalVerts * 2);
+  const colOut = new Float32Array(totalVerts * 3);
+  const idxOut = new Uint32Array(totalIndices);
+
+  let vOffset = 0;
+  let iOffset = 0;
+
+  chunks.forEach((c) => {
+    const idx = c.indices[matId];
+    if (!idx || idx.length === 0) return;
+    const p = c.positions[matId];
+    const n = c.normals[matId];
+    const u = c.uvs[matId];
+    const col = c.colors[matId];
+    const ox = c.cx * CHUNK_SIZE;
+    const oz = c.cz * CHUNK_SIZE;
+    const vBase = vOffset * 3;
+    const uvBase = vOffset * 2;
+    const vCount = p.length / 3;
+
+    for (let i = 0; i < p.length; i += 3) {
+      posOut[vBase + i] = p[i] + ox;
+      posOut[vBase + i + 1] = p[i + 1];
+      posOut[vBase + i + 2] = p[i + 2] + oz;
+    }
+    normOut.set(n, vBase);
+    uvOut.set(u, uvBase);
+    colOut.set(col, vBase);
+
+    for (let i = 0; i < idx.length; i++) {
+      idxOut[iOffset + i] = idx[i] + vOffset;
+    }
+
+    vOffset += vCount;
+    iOffset += idx.length;
+  });
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(posOut, 3));
+  geo.setAttribute("normal", new THREE.BufferAttribute(normOut, 3));
+  geo.setAttribute("uv", new THREE.BufferAttribute(uvOut, 2));
+  geo.setAttribute("color", new THREE.BufferAttribute(colOut, 3));
+  geo.setIndex(new THREE.BufferAttribute(idxOut, 1));
+  geo.computeBoundingSphere();
+  return geo;
+}
 
 export default function WorldCanvas() {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const showGridRef = useRef<boolean>(false);
   const bloomEnabledRef = useRef<boolean>(true);
+  const timeModeRef = useRef<TimeMode>("golden");
   const gridGroupRef = useRef<THREE.Group | null>(null);
   const bloomPassRef = useRef<UnrealBloomPass | null>(null);
-  const resetFnRef = useRef<(() => void) | null>(null);
+  const teleportFnRef = useRef<((preset: SpawnPreset) => void) | null>(null);
 
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [errorMsg, setErrorMsg] = useState<string>("");
   const [showGrid, setShowGrid] = useState<boolean>(false);
   const [bloomEnabled, setBloomEnabled] = useState<boolean>(true);
+  const [timeMode, setTimeMode] = useState<TimeMode>("golden");
   const [hud, setHud] = useState<HudState>({
     cx: 0,
     cz: 0,
     x: INITIAL_SPAWN.x,
     y: INITIAL_SPAWN.y,
     z: INITIAL_SPAWN.z,
-    district: "Campus Quad",
+    district: "North Campus Heritage",
     loadedCount: 0,
     buildings: 0,
     trees: 0,
-    streetlights: 0,
+    propsTotal: 0,
     triangles: 0,
     drawCalls: 0,
     fps: 60,
@@ -148,9 +278,7 @@ export default function WorldCanvas() {
     setShowGrid((prev) => {
       const next = !prev;
       showGridRef.current = next;
-      if (gridGroupRef.current) {
-        gridGroupRef.current.visible = next;
-      }
+      if (gridGroupRef.current) gridGroupRef.current.visible = next;
       return next;
     });
   }, []);
@@ -159,15 +287,19 @@ export default function WorldCanvas() {
     setBloomEnabled((prev) => {
       const next = !prev;
       bloomEnabledRef.current = next;
-      if (bloomPassRef.current) {
-        bloomPassRef.current.enabled = next;
-      }
+      if (bloomPassRef.current) bloomPassRef.current.enabled = next;
       return next;
     });
   }, []);
 
-  const handleReset = useCallback(() => {
-    resetFnRef.current?.();
+  const selectTimeMode = useCallback((mode: TimeMode) => {
+    timeModeRef.current = mode;
+    setTimeMode(mode);
+  }, []);
+
+  const jumpToZone = useCallback((zoneKey: string) => {
+    const preset = ZONES[zoneKey];
+    if (preset) teleportFnRef.current?.(preset);
   }, []);
 
   useEffect(() => {
@@ -177,6 +309,7 @@ export default function WorldCanvas() {
     let disposed = false;
     let rafId = 0;
     let manager: WasmChunkManager | null = null;
+    const tBootStart = performance.now();
 
     const isMobile =
       window.matchMedia("(max-width: 768px)").matches ||
@@ -185,9 +318,6 @@ export default function WorldCanvas() {
     const width = container.clientWidth;
     const height = Math.max(container.clientHeight, 1);
 
-    const tBootStart = performance.now();
-
-    // WebGL Renderer with ACESFilmicToneMapping + PCFShadowMap (Three.js 0.188+)
     const renderer = new THREE.WebGLRenderer({
       antialias: true,
       powerPreference: "high-performance",
@@ -201,31 +331,29 @@ export default function WorldCanvas() {
     renderer.info.autoReset = false;
     container.appendChild(renderer.domElement);
 
-    // Scene + Golden-Hour FogExp2 distance haze
     const scene = new THREE.Scene();
-    scene.fog = new THREE.FogExp2(HORIZON_HAZE_HEX, 0.0033);
+    const fog = new THREE.FogExp2(HORIZON_HAZE_HEX, 0.0034);
+    scene.fog = fog;
 
     const camera = new THREE.PerspectiveCamera(58, width / height, 0.5, 1300);
     camera.rotation.order = "YXZ";
 
-    // Atmospheric Rayleigh + Mie golden-hour sky dome
+    // Atmospheric Rayleigh + Mie scattering sky dome
     const skyGeo = new THREE.SphereGeometry(950, 32, 20);
     const skyMat = createGoldenHourSkyMaterial(GOLDEN_HOUR_SUN_DIR);
     const skyDome = new THREE.Mesh(skyGeo, skyMat);
     scene.add(skyDome);
 
-    // Fast non-blocking golden-hour sky PMREM baking (Three.js 0.188 PMREM uses 256 GGX samples).
-    // Deferred past first frame so startup completes immediately, and skipped on software WebGL.
+    // Optional deferred golden-hour PMREM (skipped on software WebGL for instant startup)
     let envTarget: THREE.WebGLCubeRenderTarget | null = null;
     let pmremTimer = 0;
-
     const isSoftwareWebGL = (() => {
       try {
         const gl = renderer.getContext();
         const dbg = gl.getExtension("WEBGL_debug_renderer_info");
         if (!dbg) return false;
-        const rendererName = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "");
-        return /swiftshader|llvmpipe|software|mesa offscreen/i.test(rendererName);
+        const name = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "");
+        return /swiftshader|llvmpipe|software|mesa offscreen/i.test(name);
       } catch {
         return false;
       }
@@ -234,36 +362,18 @@ export default function WorldCanvas() {
     const bakeDeferredPmrem = () => {
       if (disposed || isSoftwareWebGL) return;
       try {
-        const w = 128;
-        const h = 64;
         const canvas = document.createElement("canvas");
-        canvas.width = w;
-        canvas.height = h;
+        canvas.width = 128;
+        canvas.height = 64;
         const ctx = canvas.getContext("2d");
         if (!ctx) return;
-
-        // Paint golden-hour gradient into tiny equirectangular canvas (< 0.5ms CPU)
-        const grad = ctx.createLinearGradient(0, 0, 0, h);
-        grad.addColorStop(0.0, "#1f3c68");
-        grad.addColorStop(0.32, "#557da8");
-        grad.addColorStop(0.49, "#e6ad7c");
-        grad.addColorStop(0.55, "#c58f68");
-        grad.addColorStop(1.0, "#4b423b");
+        const grad = ctx.createLinearGradient(0, 0, 0, 64);
+        grad.addColorStop(0.0, "#1b335c");
+        grad.addColorStop(0.35, "#6b5670");
+        grad.addColorStop(0.5, "#ff9e5e");
+        grad.addColorStop(1.0, "#45352c");
         ctx.fillStyle = grad;
-        ctx.fillRect(0, 0, w, h);
-
-        // Warm Mie solar glow aligned with GOLDEN_HOUR_SUN_DIR
-        const sunAz = Math.atan2(GOLDEN_HOUR_SUN_DIR.z, GOLDEN_HOUR_SUN_DIR.x);
-        const sunU = ((sunAz / (Math.PI * 2)) + 1) % 1;
-        const sunV = 0.5 - Math.asin(GOLDEN_HOUR_SUN_DIR.y) / Math.PI;
-        const sx = sunU * w;
-        const sy = sunV * h;
-        const rad = ctx.createRadialGradient(sx, sy, 1, sx, sy, 26);
-        rad.addColorStop(0.0, "rgba(255, 240, 205, 0.95)");
-        rad.addColorStop(0.35, "rgba(255, 198, 130, 0.45)");
-        rad.addColorStop(1.0, "rgba(255, 175, 105, 0.0)");
-        ctx.fillStyle = rad;
-        ctx.fillRect(0, 0, w, h);
+        ctx.fillRect(0, 0, 128, 64);
 
         const equirect = new THREE.CanvasTexture(canvas);
         equirect.mapping = THREE.EquirectangularReflectionMapping;
@@ -275,18 +385,18 @@ export default function WorldCanvas() {
         scene.environment = envTarget.texture;
         equirect.dispose();
         pmrem.dispose();
-      } catch (err) {
-        console.warn("Skipped optional PMREM environment bake:", err);
+      } catch {
+        // Non-fatal
       }
     };
 
-    // Golden-Hour Lighting Rig
-    const hemiLight = new THREE.HemisphereLight(0x7ca2d6, 0x6f5540, 0.78);
+    // Dynamic lighting rig updated smoothly every frame from AtmosphereState
+    const hemiLight = new THREE.HemisphereLight(0x8a7fa6, 0x7c4f31, 0.72);
     scene.add(hemiLight);
 
     const shadowMapSize = isMobile ? 1024 : 2048;
     const shadowHalf = isMobile ? 140 : 185;
-    const sunLight = new THREE.DirectionalLight(0xffcb8a, 2.75);
+    const sunLight = new THREE.DirectionalLight(0xffa652, 2.95);
     sunLight.castShadow = true;
     sunLight.shadow.mapSize.set(shadowMapSize, shadowMapSize);
     sunLight.shadow.camera.near = 20;
@@ -300,21 +410,14 @@ export default function WorldCanvas() {
     scene.add(sunLight);
     scene.add(sunLight.target);
 
-    // Cool sky fill / rim light for architectural shadow depth
-    const fillLight = new THREE.DirectionalLight(0x7da4dc, 0.56);
-    fillLight.position.set(
-      -GOLDEN_HOUR_SUN_DIR.x * 160,
-      95,
-      -GOLDEN_HOUR_SUN_DIR.z * 160
-    );
+    const fillLight = new THREE.DirectionalLight(0x6f84c2, 0.56);
     scene.add(fillLight);
 
-    // Procedural Noise & PBR Material Set (cached across StrictMode remounts)
     const tPbrStart = performance.now();
     const materialSet = createWorldMaterialSet(renderer, isMobile);
     const pbrMs = Math.round(performance.now() - tPbrStart);
 
-    // Subtle atmospheric golden-hour sun shafts anchored toward the low sun
+    // Subtle atmospheric sun shafts
     const shaftGroup = new THREE.Group();
     const shaftMat = createSunShaftMaterial();
     const shaftGeo = new THREE.PlaneGeometry(58, 190);
@@ -322,7 +425,6 @@ export default function WorldCanvas() {
       [-115, 72, -95, 0.14],
       [-148, 86, -64, -0.06],
       [-86, 68, -124, 0.22],
-      [-132, 78, -128, -0.15],
     ];
     for (const [sx, sy, sz, rotY] of shaftConfigs) {
       const plane = new THREE.Mesh(shaftGeo, shaftMat);
@@ -334,113 +436,112 @@ export default function WorldCanvas() {
     }
     scene.add(shaftGroup);
 
-    // Global InstancedMesh Batches (keeps draw calls low across all 9 active chunks!)
-    const treeTrunkGeo = createTreeTrunkGeometry();
-    const treeFoliageGeo = createTreeFoliageGeometry();
-    const lampPoleGeo = createStreetlightPoleGeometry();
-    const lampBulbGeo = createStreetlightBulbGeometry();
-    const lightConeGeo = createLightConeGeometry();
+    // 10 Merged Static PBR Meshes (1 draw call per material across ALL 9 chunks!)
+    const staticGroup = new THREE.Group();
+    const mergedMeshes: Array<THREE.Mesh | null> = new Array(10).fill(null);
+    scene.add(staticGroup);
+
+    // Global InstancedMesh Batches for Delhi street-level density (< 20 draw calls total!)
+    const geos = {
+      trunk: createTreeTrunkGeometry(),
+      foliage: createTreeFoliageGeometry(),
+      lampPole: createStreetlightPoleGeometry(),
+      lampBulb: createStreetlightBulbGeometry(),
+      lightCone: createLightConeGeometry(),
+      auto: createAutoRickshawGeometry(),
+      bike: createBikeGeometry(),
+      cart: createChaiCartGeometry(),
+      bulb: createHangingBulbGeometry(),
+      pole: createUtilityPoleGeometry(),
+      tank: createWaterTankGeometry(),
+      barrier: createBarrierGeometry(),
+      stall: createMarketStallGeometry(),
+      busStop: createBusStopGeometry(),
+      rock: createRidgeRockGeometry(),
+      ac: createAcUnitGeometry(),
+      poster: createPosterGeometry(),
+      metroLight: createMetroLightGeometry(),
+    };
     const lightConeMat = createLightConeMaterial();
 
-    const treeTrunksMesh = new THREE.InstancedMesh(
-      treeTrunkGeo,
-      materialSet.treeTrunkMaterial,
-      MAX_TREE_INSTANCES
-    );
-    treeTrunksMesh.castShadow = true;
-    treeTrunksMesh.receiveShadow = true;
-    treeTrunksMesh.count = 0;
-    treeTrunksMesh.frustumCulled = false;
+    const makeInst = (
+      geo: THREE.BufferGeometry,
+      mat: THREE.Material,
+      cap: number,
+      castShadow = false,
+      receiveShadow = false
+    ) => {
+      const m = new THREE.InstancedMesh(geo, mat, cap);
+      m.count = 0;
+      m.castShadow = castShadow;
+      m.receiveShadow = receiveShadow;
+      m.frustumCulled = false;
+      scene.add(m);
+      return m;
+    };
 
-    const treeFoliageMesh = new THREE.InstancedMesh(
-      treeFoliageGeo,
-      materialSet.treeFoliageMaterial,
-      MAX_TREE_INSTANCES
-    );
-    treeFoliageMesh.castShadow = true;
-    treeFoliageMesh.receiveShadow = true;
-    treeFoliageMesh.count = 0;
-    treeFoliageMesh.frustumCulled = false;
+    const inst = {
+      trunks: makeInst(geos.trunk, materialSet.treeTrunkMaterial, CAPS.trees, true, true),
+      foliage: makeInst(geos.foliage, materialSet.treeFoliageMaterial, CAPS.trees, true, true),
+      lampPoles: makeInst(geos.lampPole, materialSet.lampPoleMaterial, CAPS.lights, true),
+      lampBulbs: makeInst(geos.lampBulb, materialSet.lampBulbMaterial, CAPS.lights),
+      lightCones: makeInst(geos.lightCone, lightConeMat, CAPS.lights),
+      autos: makeInst(geos.auto, materialSet.autoMaterial, CAPS.autos, true, true),
+      bikes: makeInst(geos.bike, materialSet.bikeMaterial, CAPS.bikes, true),
+      carts: makeInst(geos.cart, materialSet.cartMaterial, CAPS.carts, true, true),
+      cartBulbs: makeInst(geos.bulb, materialSet.cartBulbMaterial, CAPS.carts + CAPS.stalls),
+      poles: makeInst(geos.pole, materialSet.poleMaterial, CAPS.poles, true),
+      tanks: makeInst(geos.tank, materialSet.tankMaterial, CAPS.tanks, true),
+      barriers: makeInst(geos.barrier, materialSet.barrierMaterial, CAPS.barriers, false, true),
+      stalls: makeInst(geos.stall, materialSet.stallMaterial, CAPS.stalls, true, true),
+      busStops: makeInst(geos.busStop, materialSet.busStopMaterial, CAPS.busStops, true),
+      rocks: makeInst(geos.rock, materialSet.rockMaterial, CAPS.rocks, true, true),
+      acUnits: makeInst(geos.ac, materialSet.acMaterial, CAPS.acUnits),
+      posters: makeInst(geos.poster, materialSet.posterMaterial, CAPS.posters),
+      metroLights: makeInst(geos.metroLight, materialSet.metroLightMaterial, CAPS.metroLights),
+    };
+    inst.lightCones.renderOrder = 2;
 
-    const lampPolesMesh = new THREE.InstancedMesh(
-      lampPoleGeo,
-      materialSet.lampPoleMaterial,
-      MAX_LIGHT_INSTANCES
-    );
-    lampPolesMesh.castShadow = true;
-    lampPolesMesh.count = 0;
-    lampPolesMesh.frustumCulled = false;
-
-    const lampBulbsMesh = new THREE.InstancedMesh(
-      lampBulbGeo,
-      materialSet.lampBulbMaterial,
-      MAX_LIGHT_INSTANCES
-    );
-    lampBulbsMesh.count = 0;
-    lampBulbsMesh.frustumCulled = false;
-
-    const lightConesMesh = new THREE.InstancedMesh(
-      lightConeGeo,
-      lightConeMat,
-      MAX_LIGHT_INSTANCES
-    );
-    lightConesMesh.count = 0;
-    lightConesMesh.frustumCulled = false;
-    lightConesMesh.renderOrder = 2;
-
-    scene.add(
-      treeTrunksMesh,
-      treeFoliageMesh,
-      lampPolesMesh,
-      lampBulbsMesh,
-      lightConesMesh
-    );
-
-    const chunkGroup = new THREE.Group();
-    scene.add(chunkGroup);
+    // Single batched LineSegments for sagging overhead Delhi power cables between utility poles
+    const cableMat = new THREE.LineBasicMaterial({
+      color: 0x1e2228,
+      transparent: true,
+      opacity: 0.72,
+    });
+    let cableLines: THREE.LineSegments | null = null;
 
     const gridGroup = new THREE.Group();
     gridGroup.visible = showGridRef.current;
     scene.add(gridGroup);
     gridGroupRef.current = gridGroup;
-
     const borderTemplate = createChunkBorderLines();
     const chunkBorders = new Map<string, THREE.LineSegments>();
-    const loadedChunks = new Map<string, LoadedChunkEntry>();
+    const chunkCache = new Map<string, ChunkRawCache>();
 
-    // HDR EffectComposer pipeline: RenderPass -> UnrealBloomPass -> Color Grading -> OutputPass
-    const rtParams: THREE.RenderTargetOptions = {
+    // HDR EffectComposer post-processing pipeline
+    const renderTarget = new THREE.WebGLRenderTarget(width, height, {
       type: THREE.HalfFloatType,
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
-    };
-    const renderTarget = new THREE.WebGLRenderTarget(width, height, rtParams);
+    });
     const composer = new EffectComposer(renderer, renderTarget);
-
-    const renderPass = new RenderPass(scene, camera);
-    composer.addPass(renderPass);
+    composer.addPass(new RenderPass(scene, camera));
 
     const bloomRes = new THREE.Vector2(
       isMobile ? Math.floor(width * 0.5) : width,
       isMobile ? Math.floor(height * 0.5) : height
     );
-    const bloomPass = new UnrealBloomPass(bloomRes, 0.42, 0.34, 1.28);
+    const bloomPass = new UnrealBloomPass(bloomRes, 0.48, 0.36, 1.15);
     bloomPass.enabled = bloomEnabledRef.current;
     composer.addPass(bloomPass);
     bloomPassRef.current = bloomPass;
 
     const colorGradePass = new ShaderPass(CinematicColorGradeShader);
     composer.addPass(colorGradePass);
+    composer.addPass(new OutputPass());
 
-    const outputPass = new OutputPass();
-    composer.addPass(outputPass);
-
-    // Free-roam camera state
-    const pos = new THREE.Vector3(
-      INITIAL_SPAWN.x,
-      INITIAL_SPAWN.y,
-      INITIAL_SPAWN.z
-    );
+    // Camera state
+    const pos = new THREE.Vector3(INITIAL_SPAWN.x, INITIAL_SPAWN.y, INITIAL_SPAWN.z);
     const vel = new THREE.Vector3();
     let yaw = INITIAL_SPAWN.yaw;
     let pitch = INITIAL_SPAWN.pitch;
@@ -451,90 +552,72 @@ export default function WorldCanvas() {
     };
     syncCamera();
 
-    resetFnRef.current = () => {
-      pos.set(INITIAL_SPAWN.x, INITIAL_SPAWN.y, INITIAL_SPAWN.z);
+    teleportFnRef.current = (preset: SpawnPreset) => {
+      pos.set(preset.x, preset.y, preset.z);
       vel.set(0, 0, 0);
-      yaw = INITIAL_SPAWN.yaw;
-      pitch = INITIAL_SPAWN.pitch;
+      yaw = preset.yaw;
+      pitch = preset.pitch;
       syncCamera();
     };
 
-    // Input state
     const keys = new Set<string>();
     let isDragging = false;
-    let lastPointerX = 0;
-    let lastPointerY = 0;
+    let lastPX = 0;
+    let lastPY = 0;
     let lastDeltaLabel = "Initial 3x3";
     let recentNewKeys = new Set<string>();
     let newHighlightUntil = 0;
     let lastCenterX = 0;
     let lastCenterZ = 0;
+    let activeSceneCalls = 0;
+    let activePropsTotal = 0;
 
     const onKeyDown = (e: KeyboardEvent) => {
-      const code = e.code;
-      if (
-        ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].includes(
-          code
-        )
-      ) {
+      if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].includes(e.code)) {
         e.preventDefault();
       }
-      if (code === "KeyG" && !e.repeat) {
-        toggleGrid();
+      if (e.code === "KeyG" && !e.repeat) return toggleGrid();
+      if (e.code === "KeyB" && !e.repeat) return toggleBloom();
+      if (e.code === "KeyR" && !e.repeat) return teleportFnRef.current?.(INITIAL_SPAWN);
+      if (e.code === "KeyT" && !e.repeat) {
+        const order: TimeMode[] = ["golden", "noon", "night", "cycle"];
+        const next = order[(order.indexOf(timeModeRef.current) + 1) % order.length];
+        timeModeRef.current = next;
+        setTimeMode(next);
         return;
       }
-      if (code === "KeyB" && !e.repeat) {
-        toggleBloom();
-        return;
-      }
-      if (code === "KeyR" && !e.repeat) {
-        resetFnRef.current?.();
-        return;
-      }
-      keys.add(code);
+      keys.add(e.code);
     };
-
     const onKeyUp = (e: KeyboardEvent) => keys.delete(e.code);
     const onBlur = () => {
       keys.clear();
       isDragging = false;
     };
-
     const onPointerDown = (e: PointerEvent) => {
       isDragging = true;
-      lastPointerX = e.clientX;
-      lastPointerY = e.clientY;
+      lastPX = e.clientX;
+      lastPY = e.clientY;
       renderer.domElement.setPointerCapture(e.pointerId);
     };
-
     const onPointerMove = (e: PointerEvent) => {
       if (!isDragging) return;
-      const dx = e.clientX - lastPointerX;
-      const dy = e.clientY - lastPointerY;
-      lastPointerX = e.clientX;
-      lastPointerY = e.clientY;
-      const sensitivity = 0.0042;
-      yaw -= dx * sensitivity;
-      pitch = Math.max(
-        -Math.PI * 0.47,
-        Math.min(Math.PI * 0.47, pitch - dy * sensitivity)
-      );
+      yaw -= (e.clientX - lastPX) * 0.0042;
+      pitch = Math.max(-Math.PI * 0.47, Math.min(Math.PI * 0.47, pitch - (e.clientY - lastPY) * 0.0042));
+      lastPX = e.clientX;
+      lastPY = e.clientY;
     };
-
     const onPointerUp = (e: PointerEvent) => {
       isDragging = false;
       if (renderer.domElement.hasPointerCapture(e.pointerId)) {
         renderer.domElement.releasePointerCapture(e.pointerId);
       }
     };
-
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      const forward = new THREE.Vector3(0, 0, -1).applyEuler(camera.rotation);
-      pos.addScaledVector(forward, -e.deltaY * 0.14);
+      const fwd = new THREE.Vector3(0, 0, -1).applyEuler(camera.rotation);
+      pos.addScaledVector(fwd, -e.deltaY * 0.14);
       pos.y = Math.max(2.2, Math.min(260, pos.y));
     };
-
     const onResize = () => {
       if (!container) return;
       const w = container.clientWidth;
@@ -543,10 +626,7 @@ export default function WorldCanvas() {
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
       composer.setSize(w, h);
-      bloomPass.resolution.set(
-        isMobile ? Math.floor(w * 0.5) : w,
-        isMobile ? Math.floor(h * 0.5) : h
-      );
+      bloomPass.resolution.set(isMobile ? Math.floor(w * 0.5) : w, isMobile ? Math.floor(h * 0.5) : h);
     };
 
     window.addEventListener("keydown", onKeyDown);
@@ -559,88 +639,284 @@ export default function WorldCanvas() {
     renderer.domElement.addEventListener("pointercancel", onPointerUp);
     renderer.domElement.addEventListener("wheel", onWheel, { passive: false });
 
-    // Scratch math objects for zero-GC instance matrix rebuilds
     const dummy = new THREE.Object3D();
-    const tintColor = new THREE.Color();
+    const tint = new THREE.Color();
 
-    const rebuildGlobalInstances = (mgr: WasmChunkManager) => {
-      const treeStride = mgr.tree_instance_stride;
-      const lightStride = mgr.streetlight_instance_stride;
-      let treeIdx = 0;
-      let lightIdx = 0;
+    const rebuildMergedWorld = () => {
+      let staticCount = 0;
+      for (let matId = 0; matId < 10; matId++) {
+        const old = mergedMeshes[matId];
+        if (old) {
+          staticGroup.remove(old);
+          old.geometry.dispose();
+          mergedMeshes[matId] = null;
+        }
+        const mergedGeo = mergeMaterialAcrossChunks(chunkCache, matId);
+        if (!mergedGeo) continue;
+        const m = new THREE.Mesh(mergedGeo, materialSet.chunkMaterials[matId]);
+        m.receiveShadow = matId !== 9;
+        m.castShadow = matId >= 2 && matId <= 7; // buildings, pillars, viaduct & walls cast crisp shadows
+        staticGroup.add(m);
+        mergedMeshes[matId] = m;
+        staticCount += 1;
+      }
 
-      loadedChunks.forEach((chunk) => {
-        const originX = chunk.cx * CHUNK_SIZE;
-        const originZ = chunk.cz * CHUNK_SIZE;
+      // Rebuild all 18 global InstancedMesh batches + sagging power cable LineSegments
+      let nTree = 0, nLight = 0, nAuto = 0, nBike = 0, nCart = 0, nBulb = 0;
+      let nPole = 0, nTank = 0, nBar = 0, nStall = 0, nBus = 0, nRock = 0;
+      let nAc = 0, nPost = 0, nMetro = 0;
+      const cableVerts: number[] = [];
 
-        // Trees
-        const tData = chunk.trees;
-        for (let i = 0; i < tData.length; i += treeStride) {
-          if (treeIdx >= MAX_TREE_INSTANCES) break;
-          const lx = tData[i];
-          const y = tData[i + 1];
-          const lz = tData[i + 2];
-          const scale = tData[i + 3];
-          const rotY = tData[i + 4];
-          const tintSeed = tData[i + 5];
+      chunkCache.forEach((c) => {
+        const ox = c.cx * CHUNK_SIZE;
+        const oz = c.cz * CHUNK_SIZE;
 
-          dummy.position.set(originX + lx, y, originZ + lz);
-          dummy.rotation.set(0, rotY, 0);
-          dummy.scale.set(scale, scale * (0.92 + tintSeed * 0.2), scale);
+        // 0: Trees (stride 6)
+        const tr = c.props[0];
+        for (let i = 0; i < tr.length && nTree < CAPS.trees; i += 6) {
+          const s = tr[i + 3];
+          const ts = tr[i + 5];
+          dummy.position.set(ox + tr[i], tr[i + 1], oz + tr[i + 2]);
+          dummy.rotation.set(0, tr[i + 4], 0);
+          dummy.scale.set(s, s * (0.92 + ts * 0.2), s);
           dummy.updateMatrix();
-
-          treeTrunksMesh.setMatrixAt(treeIdx, dummy.matrix);
-          treeFoliageMesh.setMatrixAt(treeIdx, dummy.matrix);
-
-          const pIdx = Math.floor(tintSeed * FOLIAGE_PALETTE.length) % FOLIAGE_PALETTE.length;
-          tintColor.copy(FOLIAGE_PALETTE[pIdx]);
-          tintColor.offsetHSL(
-            (tintSeed - 0.5) * 0.03,
-            (tintSeed - 0.5) * 0.08,
-            (tintSeed - 0.5) * 0.08
-          );
-          treeFoliageMesh.setColorAt(treeIdx, tintColor);
-          treeIdx += 1;
+          inst.trunks.setMatrixAt(nTree, dummy.matrix);
+          inst.foliage.setMatrixAt(nTree, dummy.matrix);
+          tint.copy(FOLIAGE_PALETTE[Math.floor(ts * FOLIAGE_PALETTE.length) % FOLIAGE_PALETTE.length]);
+          tint.offsetHSL((ts - 0.5) * 0.03, (ts - 0.5) * 0.08, (ts - 0.5) * 0.08);
+          inst.foliage.setColorAt(nTree, tint);
+          nTree++;
         }
 
-        // Streetlights + glowing bulbs + volumetric additive cones
-        const lData = chunk.streetlights;
-        for (let i = 0; i < lData.length; i += lightStride) {
-          if (lightIdx >= MAX_LIGHT_INSTANCES) break;
-          const lx = lData[i];
-          const y = lData[i + 1];
-          const lz = lData[i + 2];
-          const dx = lData[i + 3];
-          const dz = lData[i + 4];
-
-          // Geometry arm points along +X; rotate around Y to align with (dx, dz)
-          const rotY = Math.atan2(-dz, dx);
-          dummy.position.set(originX + lx, y, originZ + lz);
-          dummy.rotation.set(0, rotY, 0);
+        // 1: Streetlights + cones (stride 5)
+        const sl = c.props[1];
+        for (let i = 0; i < sl.length && nLight < CAPS.lights; i += 5) {
+          dummy.position.set(ox + sl[i], sl[i + 1], oz + sl[i + 2]);
+          dummy.rotation.set(0, Math.atan2(-sl[i + 4], sl[i + 3]), 0);
           dummy.scale.set(1, 1, 1);
           dummy.updateMatrix();
+          inst.lampPoles.setMatrixAt(nLight, dummy.matrix);
+          inst.lampBulbs.setMatrixAt(nLight, dummy.matrix);
+          inst.lightCones.setMatrixAt(nLight, dummy.matrix);
+          nLight++;
+        }
 
-          lampPolesMesh.setMatrixAt(lightIdx, dummy.matrix);
-          lampBulbsMesh.setMatrixAt(lightIdx, dummy.matrix);
-          lightConesMesh.setMatrixAt(lightIdx, dummy.matrix);
-          lightIdx += 1;
+        // 2: Auto-rickshaws (stride 5)
+        const au = c.props[2];
+        for (let i = 0; i < au.length && nAuto < CAPS.autos; i += 5) {
+          dummy.position.set(ox + au[i], au[i + 1], oz + au[i + 2]);
+          dummy.rotation.set(0, au[i + 3], 0);
+          dummy.scale.set(1, 1, 1);
+          dummy.updateMatrix();
+          inst.autos.setMatrixAt(nAuto, dummy.matrix);
+          inst.autos.setColorAt(nAuto, AUTO_PALETTE[Math.floor(au[i + 4] * AUTO_PALETTE.length) % AUTO_PALETTE.length]);
+          nAuto++;
+        }
+
+        // 3: Parked bikes & scooters (stride 5)
+        const bk = c.props[3];
+        for (let i = 0; i < bk.length && nBike < CAPS.bikes; i += 5) {
+          dummy.position.set(ox + bk[i], bk[i + 1], oz + bk[i + 2]);
+          dummy.rotation.set(0, bk[i + 3], 0);
+          dummy.scale.set(1, 1, 1);
+          dummy.updateMatrix();
+          inst.bikes.setMatrixAt(nBike, dummy.matrix);
+          inst.bikes.setColorAt(nBike, BIKE_PALETTE[Math.floor(bk[i + 4] * BIKE_PALETTE.length) % BIKE_PALETTE.length]);
+          nBike++;
+        }
+
+        // 4: Chai tapris & momo carts + hanging glowing bulbs (stride 5)
+        const ct = c.props[4];
+        for (let i = 0; i < ct.length && nCart < CAPS.carts; i += 5) {
+          dummy.position.set(ox + ct[i], ct[i + 1], oz + ct[i + 2]);
+          dummy.rotation.set(0, ct[i + 3], 0);
+          dummy.scale.set(1, 1, 1);
+          dummy.updateMatrix();
+          inst.carts.setMatrixAt(nCart, dummy.matrix);
+          tint.setHex(ct[i + 4] > 0.5 ? 0x9c6238 : 0x7b4f32);
+          inst.carts.setColorAt(nCart, tint);
+          nCart++;
+          if (nBulb < CAPS.carts + CAPS.stalls) {
+            inst.cartBulbs.setMatrixAt(nBulb++, dummy.matrix);
+          }
+        }
+
+        // 5: Utility poles + sagging overhead power cables (stride 5)
+        const pl = c.props[5];
+        const polePts: Array<[number, number, number]> = [];
+        for (let i = 0; i < pl.length && nPole < CAPS.poles; i += 5) {
+          const px = ox + pl[i];
+          const py = pl[i + 1];
+          const pz = oz + pl[i + 2];
+          dummy.position.set(px, py, pz);
+          dummy.rotation.set(0, Math.atan2(-pl[i + 4], pl[i + 3]), 0);
+          dummy.scale.set(1, 1, 1);
+          dummy.updateMatrix();
+          inst.poles.setMatrixAt(nPole++, dummy.matrix);
+          polePts.push([px, py + 8.2, pz]);
+        }
+        // Connect pairs on same street edge with catenary sag segments
+        for (let i = 0; i < polePts.length; i++) {
+          for (let j = i + 1; j < polePts.length; j++) {
+            const a = polePts[i];
+            const b = polePts[j];
+            const d = Math.hypot(a[0] - b[0], a[2] - b[2]);
+            if (d > 20 && d < 66 && (Math.abs(a[0] - b[0]) < 2.0 || Math.abs(a[2] - b[2]) < 2.0)) {
+              const segs = 4;
+              for (let s = 0; s < segs; s++) {
+                const t0 = s / segs;
+                const t1 = (s + 1) / segs;
+                const sag0 = -Math.sin(t0 * Math.PI) * 1.35;
+                const sag1 = -Math.sin(t1 * Math.PI) * 1.35;
+                cableVerts.push(
+                  a[0] + (b[0] - a[0]) * t0, a[1] + sag0, a[2] + (b[2] - a[2]) * t0,
+                  a[0] + (b[0] - a[0]) * t1, a[1] + sag1, a[2] + (b[2] - a[2]) * t1
+                );
+              }
+            }
+          }
+        }
+
+        // 6: Rooftop water tanks (stride 4)
+        const tk = c.props[6];
+        for (let i = 0; i < tk.length && nTank < CAPS.tanks; i += 4) {
+          const s = tk[i + 3];
+          dummy.position.set(ox + tk[i], tk[i + 1], oz + tk[i + 2]);
+          dummy.rotation.set(0, 0, 0);
+          dummy.scale.set(s, s, s);
+          dummy.updateMatrix();
+          inst.tanks.setMatrixAt(nTank++, dummy.matrix);
+        }
+
+        // 7: Jersey barriers (0) & dustbins (1) (stride 5)
+        const br = c.props[7];
+        for (let i = 0; i < br.length && nBar < CAPS.barriers; i += 5) {
+          const isBin = br[i + 4] > 0.5;
+          dummy.position.set(ox + br[i], br[i + 1], oz + br[i + 2]);
+          dummy.rotation.set(0, br[i + 3], 0);
+          dummy.scale.set(isBin ? 0.85 : 1, isBin ? 0.95 : 1, isBin ? 0.25 : 1);
+          dummy.updateMatrix();
+          inst.barriers.setMatrixAt(nBar, dummy.matrix);
+          tint.setHex(isBin ? 0x2c6e49 : 0xc2bcb2);
+          inst.barriers.setColorAt(nBar, tint);
+          nBar++;
+        }
+
+        // 8: Sabzi Mandi colorful tarp stalls (stride 5)
+        const st = c.props[8];
+        for (let i = 0; i < st.length && nStall < CAPS.stalls; i += 5) {
+          dummy.position.set(ox + st[i], st[i + 1], oz + st[i + 2]);
+          dummy.rotation.set(0, st[i + 3], 0);
+          dummy.scale.set(1, 1, 1);
+          dummy.updateMatrix();
+          inst.stalls.setMatrixAt(nStall, dummy.matrix);
+          inst.stalls.setColorAt(nStall, STALL_TARP_PALETTE[Math.floor(st[i + 4] * STALL_TARP_PALETTE.length) % STALL_TARP_PALETTE.length]);
+          nStall++;
+          if (nBulb < CAPS.carts + CAPS.stalls) {
+            dummy.position.y += 0.26;
+            dummy.updateMatrix();
+            inst.cartBulbs.setMatrixAt(nBulb++, dummy.matrix);
+          }
+        }
+
+        // 9: DTC Bus stops (stride 4)
+        const bs = c.props[9];
+        for (let i = 0; i < bs.length && nBus < CAPS.busStops; i += 4) {
+          dummy.position.set(ox + bs[i], bs[i + 1], oz + bs[i + 2]);
+          dummy.rotation.set(0, bs[i + 3], 0);
+          dummy.scale.set(1, 1, 1);
+          dummy.updateMatrix();
+          inst.busStops.setMatrixAt(nBus++, dummy.matrix);
+        }
+
+        // 10: Kamla Nehru Ridge quartzite rocks (stride 5)
+        const rk = c.props[10];
+        for (let i = 0; i < rk.length && nRock < CAPS.rocks; i += 5) {
+          const s = rk[i + 3];
+          dummy.position.set(ox + rk[i], rk[i + 1], oz + rk[i + 2]);
+          dummy.rotation.set(0, rk[i + 4], 0);
+          dummy.scale.set(s, s, s);
+          dummy.updateMatrix();
+          inst.rocks.setMatrixAt(nRock++, dummy.matrix);
+        }
+
+        // 11: Split AC compressor units (stride 5)
+        const ac = c.props[11];
+        for (let i = 0; i < ac.length && nAc < CAPS.acUnits; i += 5) {
+          const s = ac[i + 4];
+          dummy.position.set(ox + ac[i], ac[i + 1], oz + ac[i + 2]);
+          dummy.rotation.set(0, ac[i + 3], 0);
+          dummy.scale.set(s, s, s);
+          dummy.updateMatrix();
+          inst.acUnits.setMatrixAt(nAc++, dummy.matrix);
+        }
+
+        // 12: Weathered posters/graffiti decals (stride 5)
+        const ps = c.props[12];
+        for (let i = 0; i < ps.length && nPost < CAPS.posters; i += 5) {
+          dummy.position.set(ox + ps[i], ps[i + 1], oz + ps[i + 2]);
+          dummy.rotation.set(0, ps[i + 3], 0);
+          dummy.scale.set(1, 1, 1);
+          dummy.updateMatrix();
+          inst.posters.setMatrixAt(nPost++, dummy.matrix);
+        }
+
+        // 13: Metro station platform lights (stride 5)
+        const ml = c.props[13];
+        for (let i = 0; i < ml.length && nMetro < CAPS.metroLights; i += 5) {
+          dummy.position.set(ox + ml[i], ml[i + 1], oz + ml[i + 2]);
+          dummy.rotation.set(0, ml[i + 3], 0);
+          dummy.scale.set(1, 1, 1);
+          dummy.updateMatrix();
+          inst.metroLights.setMatrixAt(nMetro++, dummy.matrix);
         }
       });
 
-      treeTrunksMesh.count = treeIdx;
-      treeFoliageMesh.count = treeIdx;
-      treeTrunksMesh.instanceMatrix.needsUpdate = true;
-      treeFoliageMesh.instanceMatrix.needsUpdate = true;
-      if (treeFoliageMesh.instanceColor) {
-        treeFoliageMesh.instanceColor.needsUpdate = true;
+      const counts: Array<[THREE.InstancedMesh, number]> = [
+        [inst.trunks, nTree],
+        [inst.foliage, nTree],
+        [inst.lampPoles, nLight],
+        [inst.lampBulbs, nLight],
+        [inst.lightCones, nLight],
+        [inst.autos, nAuto],
+        [inst.bikes, nBike],
+        [inst.carts, nCart],
+        [inst.cartBulbs, nBulb],
+        [inst.poles, nPole],
+        [inst.tanks, nTank],
+        [inst.barriers, nBar],
+        [inst.stalls, nStall],
+        [inst.busStops, nBus],
+        [inst.rocks, nRock],
+        [inst.acUnits, nAc],
+        [inst.posters, nPost],
+        [inst.metroLights, nMetro],
+      ];
+
+      let activeInstCalls = 0;
+      for (const [m, count] of counts) {
+        m.count = count;
+        m.instanceMatrix.needsUpdate = true;
+        if (m.instanceColor) m.instanceColor.needsUpdate = true;
+        if (count > 0) activeInstCalls += 1;
       }
 
-      lampPolesMesh.count = lightIdx;
-      lampBulbsMesh.count = lightIdx;
-      lightConesMesh.count = lightIdx;
-      lampPolesMesh.instanceMatrix.needsUpdate = true;
-      lampBulbsMesh.instanceMatrix.needsUpdate = true;
-      lightConesMesh.instanceMatrix.needsUpdate = true;
+      if (cableLines) {
+        scene.remove(cableLines);
+        cableLines.geometry.dispose();
+        cableLines = null;
+      }
+      if (cableVerts.length > 0) {
+        const cGeo = new THREE.BufferGeometry();
+        cGeo.setAttribute("position", new THREE.Float32BufferAttribute(cableVerts, 3));
+        cableLines = new THREE.LineSegments(cGeo, cableMat);
+        cableLines.frustumCulled = false;
+        scene.add(cableLines);
+        activeInstCalls += 1;
+      }
+
+      activePropsTotal = nAuto + nBike + nCart + nPole + nTank + nBar + nStall + nBus + nRock + nAc + nPost;
+      activeSceneCalls = staticCount + activeInstCalls + 2; // + sky + shafts
     };
 
     const streamChunks = (mgr: WasmChunkManager) => {
@@ -656,24 +932,11 @@ export default function WorldCanvas() {
 
       lastCenterX = centerX;
       lastCenterZ = centerZ;
+      const matCount = mgr.material_count;
 
-      const addedCount = added.length / 2;
-      const removedCount = removed.length / 2;
-      const materialCount = mgr.material_count;
-
-      // Immediately unload distant chunks and dispose GPU geometries
       for (let i = 0; i < removed.length; i += 2) {
-        const rx = removed[i];
-        const rz = removed[i + 1];
-        const key = chunkKey(rx, rz);
-
-        const entry = loadedChunks.get(key);
-        if (entry) {
-          chunkGroup.remove(entry.group);
-          entry.geometries.forEach((g) => g.dispose());
-          loadedChunks.delete(key);
-        }
-
+        const key = chunkKey(removed[i], removed[i + 1]);
+        chunkCache.delete(key);
         const border = chunkBorders.get(key);
         if (border) {
           gridGroup.remove(border);
@@ -681,7 +944,6 @@ export default function WorldCanvas() {
         }
       }
 
-      // Build multi-material UV BufferGeometries for newly entered chunks
       const newSet = new Set<string>();
       for (let i = 0; i < added.length; i += 2) {
         const ax = added[i];
@@ -689,53 +951,45 @@ export default function WorldCanvas() {
         const key = chunkKey(ax, az);
         newSet.add(key);
 
-        const group = new THREE.Group();
-        group.name = `chunk_${ax}_${az}`;
-        group.position.set(ax * CHUNK_SIZE, 0, az * CHUNK_SIZE);
-        const geometries: THREE.BufferGeometry[] = [];
-
-        for (let matId = 0; matId < materialCount; matId++) {
-          const indices = mgr.get_chunk_indices(ax, az, matId);
-          if (indices.length === 0) continue;
-
-          const positions = mgr.get_chunk_positions(ax, az, matId);
-          const normals = mgr.get_chunk_normals(ax, az, matId);
-          const uvs = mgr.get_chunk_uvs(ax, az, matId);
-          const colors = mgr.get_chunk_colors(ax, az, matId);
-
-          const geo = new THREE.BufferGeometry();
-          geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-          geo.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
-          geo.setAttribute("uv", new THREE.BufferAttribute(uvs, 2));
-          geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-          geo.setIndex(new THREE.BufferAttribute(indices, 1));
-          geo.computeBoundingSphere();
-
-          const mesh = new THREE.Mesh(geo, materialSet.chunkMaterials[matId]);
-          mesh.receiveShadow = true;
-          // Roads & markings skip shadow casting to maximize mobile fill/shadow throughput
-          mesh.castShadow = matId >= 4 && matId <= 7;
-          group.add(mesh);
-          geometries.push(geo);
+        const positions: Float32Array[] = [];
+        const normals: Float32Array[] = [];
+        const uvs: Float32Array[] = [];
+        const colors: Float32Array[] = [];
+        const indices: Uint32Array[] = [];
+        for (let m = 0; m < matCount; m++) {
+          const idx = mgr.get_chunk_indices(ax, az, m);
+          indices.push(idx);
+          if (idx.length > 0) {
+            positions.push(mgr.get_chunk_positions(ax, az, m));
+            normals.push(mgr.get_chunk_normals(ax, az, m));
+            uvs.push(mgr.get_chunk_uvs(ax, az, m));
+            colors.push(mgr.get_chunk_colors(ax, az, m));
+          } else {
+            positions.push(new Float32Array(0));
+            normals.push(new Float32Array(0));
+            uvs.push(new Float32Array(0));
+            colors.push(new Float32Array(0));
+          }
         }
 
-        chunkGroup.add(group);
+        const props: Float32Array[] = [];
+        for (let pid = 0; pid < 14; pid++) {
+          props.push(mgr.get_chunk_props(ax, az, pid));
+        }
 
-        const trees = mgr.get_chunk_trees(ax, az);
-        const streetlights = mgr.get_chunk_streetlights(ax, az);
         const stats = mgr.get_chunk_stats(ax, az);
-
-        loadedChunks.set(key, {
+        chunkCache.set(key, {
           cx: ax,
           cz: az,
-          group,
-          geometries,
-          trees,
-          streetlights,
-          district: stats?.district ?? "Campus Quad",
+          positions,
+          normals,
+          uvs,
+          colors,
+          indices,
+          props,
+          district: stats?.district ?? "North Campus Heritage",
           buildings: stats?.building_count ?? 0,
           treeCount: stats?.tree_count ?? 0,
-          streetlightCount: stats?.streetlight_count ?? 0,
           triangles: stats?.triangle_count ?? 0,
         });
         stats?.free();
@@ -746,61 +1000,103 @@ export default function WorldCanvas() {
         chunkBorders.set(key, border);
       }
 
-      // Rebuild compact global instanced batches in < 0.5ms
-      rebuildGlobalInstances(mgr);
-
+      rebuildMergedWorld();
       recentNewKeys = newSet;
       newHighlightUntil = performance.now() + 1400;
-      lastDeltaLabel =
-        removedCount > 0
-          ? `+${addedCount} / -${removedCount} chunks`
-          : `+${addedCount} initial`;
+      const addedCount = added.length / 2;
+      const removedCount = removed.length / 2;
+      lastDeltaLabel = removedCount > 0 ? `+${addedCount} / -${removedCount} chunks` : `+${addedCount} initial`;
     };
 
-    const publishHud = (fps: number, drawCalls: number) => {
+    const atmo = createAtmosphereState();
+    let cyclePhase = targetPhaseForMode(timeModeRef.current);
+
+    const applyAtmosphere = (dt: number) => {
+      if (timeModeRef.current === "cycle") {
+        cyclePhase = (cyclePhase + dt * 0.022) % 1;
+      } else {
+        const target = targetPhaseForMode(timeModeRef.current);
+        let diff = target - cyclePhase;
+        if (diff > 0.5) diff -= 1;
+        if (diff < -0.5) diff += 1;
+        cyclePhase = (cyclePhase + diff * Math.min(1, dt * 3.8) + 1) % 1;
+      }
+
+      evaluateAtmosphere(cyclePhase, atmo);
+
+      skyMat.uniforms.uSunDir.value.copy(atmo.sunDir);
+      skyMat.uniforms.uZenithColor.value.copy(atmo.zenithColor);
+      skyMat.uniforms.uMidSkyColor.value.copy(atmo.midSkyColor);
+      skyMat.uniforms.uHorizonColor.value.copy(atmo.horizonColor);
+      skyMat.uniforms.uSunTint.value.copy(atmo.sunTint);
+      skyMat.uniforms.uGroundColor.value.copy(atmo.groundColor);
+      skyMat.uniforms.uNightFactor.value = atmo.nightFactor;
+
+      fog.color.copy(atmo.fogColor);
+      fog.density = atmo.fogDensity;
+
+      sunLight.color.copy(atmo.sunColor);
+      sunLight.intensity = atmo.sunIntensity;
+      hemiLight.color.copy(atmo.hemiSky);
+      hemiLight.groundColor.copy(atmo.hemiGround);
+      hemiLight.intensity = atmo.hemiIntensity;
+      fillLight.color.copy(atmo.fillColor);
+      fillLight.intensity = atmo.fillIntensity;
+      fillLight.position.set(-atmo.sunDir.x * 160, 95, -atmo.sunDir.z * 160);
+
+      lightConeMat.uniforms.uIntensity.value = atmo.coneIntensity;
+      shaftMat.uniforms.uIntensity.value = atmo.shaftIntensity;
+      materialSet.glassMaterial.emissiveIntensity = atmo.windowEmissive;
+      materialSet.neonSignMaterial.emissiveIntensity = atmo.neonEmissive;
+      materialSet.lampBulbMaterial.emissiveIntensity = atmo.lampEmissive;
+      materialSet.cartBulbMaterial.emissiveIntensity = atmo.lampEmissive * 0.9;
+      materialSet.metroLightMaterial.emissiveIntensity = Math.max(1.8, atmo.neonEmissive * 0.95);
+
+      renderer.toneMappingExposure = atmo.exposure;
+      colorGradePass.uniforms.uContrast.value = atmo.gradeContrast;
+      colorGradePass.uniforms.uSaturation.value = atmo.gradeSaturation;
+      colorGradePass.uniforms.uWarmHighlights.value.copy(atmo.warmHighlights);
+      colorGradePass.uniforms.uCoolShadows.value.copy(atmo.coolShadows);
+      colorGradePass.uniforms.uVignetteStrength.value = atmo.vignette;
+    };
+
+    const publishHud = (fps: number) => {
       let totalBuildings = 0;
       let totalTrees = 0;
-      let totalLights = 0;
       let totalTriangles = 0;
-
-      loadedChunks.forEach((c) => {
+      chunkCache.forEach((c) => {
         totalBuildings += c.buildings;
         totalTrees += c.treeCount;
-        totalLights += c.streetlightCount;
         totalTriangles += c.triangles;
       });
-
-      const active = loadedChunks.get(chunkKey(lastCenterX, lastCenterZ));
+      const active = chunkCache.get(chunkKey(lastCenterX, lastCenterZ));
       const highlightActive = performance.now() < newHighlightUntil;
-
       const cells: ChunkCellView[] = [];
       for (let dz = -1; dz <= 1; dz++) {
         for (let dx = -1; dx <= 1; dx++) {
           const cx = lastCenterX + dx;
           const cz = lastCenterZ + dz;
-          const key = chunkKey(cx, cz);
           cells.push({
             cx,
             cz,
             isCenter: dx === 0 && dz === 0,
-            isNew: highlightActive && recentNewKeys.has(key),
+            isNew: highlightActive && recentNewKeys.has(chunkKey(cx, cz)),
           });
         }
       }
-
       setHud({
         cx: lastCenterX,
         cz: lastCenterZ,
         x: pos.x,
         y: pos.y,
         z: pos.z,
-        district: active?.district ?? "Campus Quad",
-        loadedCount: loadedChunks.size,
+        district: active?.district ?? "North Campus Heritage",
+        loadedCount: chunkCache.size,
         buildings: totalBuildings,
         trees: totalTrees,
-        streetlights: totalLights,
+        propsTotal: activePropsTotal,
         triangles: totalTriangles,
-        drawCalls,
+        drawCalls: activeSceneCalls,
         fps,
         lastDelta: lastDeltaLabel,
         cells,
@@ -825,7 +1121,6 @@ export default function WorldCanvas() {
       const dt = Math.min((now - prevTime) / 1000, 0.05);
       prevTime = now;
       elapsed += dt;
-
       frameCount += 1;
       fpsAccum += dt;
       if (fpsAccum >= 0.4) {
@@ -839,7 +1134,6 @@ export default function WorldCanvas() {
       forwardVec.set(-sinY, 0, -cosY);
       rightVec.set(cosY, 0, -sinY);
       moveDir.set(0, 0, 0);
-
       if (keys.has("KeyW") || keys.has("ArrowUp")) moveDir.add(forwardVec);
       if (keys.has("KeyS") || keys.has("ArrowDown")) moveDir.sub(forwardVec);
       if (keys.has("KeyD") || keys.has("ArrowRight")) moveDir.add(rightVec);
@@ -847,46 +1141,33 @@ export default function WorldCanvas() {
       if (keys.has("KeyE") || keys.has("Space")) moveDir.y += 1;
       if (keys.has("KeyQ") || keys.has("KeyC")) moveDir.y -= 1;
 
-      const sprint =
-        keys.has("ShiftLeft") || keys.has("ShiftRight") ? 3.2 : 1.0;
-      const targetSpeed = 52 * sprint;
-
-      if (moveDir.lengthSq() > 0) {
-        moveDir.normalize().multiplyScalar(targetSpeed);
-      }
-
-      const damping = 1 - Math.exp(-8.5 * dt);
-      vel.lerp(moveDir, damping);
+      const sprint = keys.has("ShiftLeft") || keys.has("ShiftRight") ? 3.2 : 1.0;
+      if (moveDir.lengthSq() > 0) moveDir.normalize().multiplyScalar(52 * sprint);
+      vel.lerp(moveDir, 1 - Math.exp(-8.5 * dt));
       pos.addScaledVector(vel, dt);
       pos.y = Math.max(2.2, Math.min(260, pos.y));
 
       syncCamera();
+      applyAtmosphere(dt);
 
-      // Anchor sky dome, golden-hour sun shafts, and texel-snapped shadows around player
       skyDome.position.set(pos.x, 0, pos.z);
       shaftGroup.position.set(pos.x, 0, pos.z);
       shaftMat.uniforms.uTime.value = elapsed;
 
       const snapX = Math.floor(pos.x / shadowTexelWorld) * shadowTexelWorld;
       const snapZ = Math.floor(pos.z / shadowTexelWorld) * shadowTexelWorld;
-      sunLight.position.set(
-        snapX + GOLDEN_HOUR_SUN_DIR.x * 260,
-        GOLDEN_HOUR_SUN_DIR.y * 260,
-        snapZ + GOLDEN_HOUR_SUN_DIR.z * 260
-      );
+      sunLight.position.set(snapX + atmo.sunDir.x * 260, atmo.sunDir.y * 260, snapZ + atmo.sunDir.z * 260);
       sunLight.target.position.set(snapX, 0, snapZ);
       sunLight.target.updateMatrixWorld();
 
-      if (manager) {
-        streamChunks(manager);
-      }
+      if (manager) streamChunks(manager);
 
       renderer.info.reset();
       composer.render();
 
       if (now - lastHudUpdate > 140) {
         lastHudUpdate = now;
-        publishHud(lastFps, renderer.info.render.calls);
+        publishHud(lastFps);
       }
     };
 
@@ -895,12 +1176,13 @@ export default function WorldCanvas() {
         if (disposed) return;
         manager = new wasm.WasmChunkManager(WORLD_SEED);
         streamChunks(manager);
+        applyAtmosphere(0);
         renderer.info.reset();
         composer.render();
-        publishHud(60, renderer.info.render.calls);
+        publishHud(60);
         setStatus("ready");
         const totalMs = Math.round(performance.now() - tBootStart);
-        console.info(`[OpenWorld] Initialized in ${totalMs}ms (PBR: ${pbrMs}ms, softwareWebGL: ${isSoftwareWebGL})`);
+        console.info(`[OpenWorld Delhi] Ready in ${totalMs}ms (PBR: ${pbrMs}ms, sceneDraws: ${activeSceneCalls})`);
         if (!isSoftwareWebGL) {
           pmremTimer = window.setTimeout(bakeDeferredPmrem, 120);
         }
@@ -910,11 +1192,7 @@ export default function WorldCanvas() {
       .catch((err) => {
         if (disposed) return;
         console.error("Failed to initialize Rust WASM ChunkManager:", err);
-        setErrorMsg(
-          err instanceof Error
-            ? err.message
-            : "Unable to load world_gen WebAssembly module."
-        );
+        setErrorMsg(err instanceof Error ? err.message : "Unable to load world_gen WebAssembly module.");
         setStatus("error");
       });
 
@@ -922,7 +1200,7 @@ export default function WorldCanvas() {
       disposed = true;
       cancelAnimationFrame(rafId);
       if (pmremTimer) window.clearTimeout(pmremTimer);
-      resetFnRef.current = null;
+      teleportFnRef.current = null;
       gridGroupRef.current = null;
       bloomPassRef.current = null;
 
@@ -936,20 +1214,20 @@ export default function WorldCanvas() {
       renderer.domElement.removeEventListener("pointercancel", onPointerUp);
       renderer.domElement.removeEventListener("wheel", onWheel);
 
-      loadedChunks.forEach((entry) => {
-        chunkGroup.remove(entry.group);
-        entry.geometries.forEach((g) => g.dispose());
+      mergedMeshes.forEach((m) => {
+        if (m) {
+          staticGroup.remove(m);
+          m.geometry.dispose();
+        }
       });
-      loadedChunks.clear();
-      chunkBorders.clear();
-
+      if (cableLines) {
+        scene.remove(cableLines);
+        cableLines.geometry.dispose();
+      }
+      cableMat.dispose();
+      Object.values(geos).forEach((g) => g.dispose());
       borderTemplate.geometry.dispose();
       (borderTemplate.material as THREE.Material).dispose();
-      treeTrunkGeo.dispose();
-      treeFoliageGeo.dispose();
-      lampPoleGeo.dispose();
-      lampBulbGeo.dispose();
-      lightConeGeo.dispose();
       lightConeMat.dispose();
       shaftGeo.dispose();
       shaftMat.dispose();
@@ -959,12 +1237,7 @@ export default function WorldCanvas() {
       materialSet.dispose();
       renderTarget.dispose();
       composer.dispose();
-
-      if (manager) {
-        manager.free();
-        manager = null;
-      }
-
+      if (manager) manager.free();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
@@ -980,15 +1253,16 @@ export default function WorldCanvas() {
         id="open-world-viewport"
         data-loaded-chunks={hud.loadedCount}
         data-center-chunk={`${hud.cx},${hud.cz}`}
-        aria-label="Interactive 3D open world city and campus viewport"
+        data-scene-draws={hud.drawCalls}
+        aria-label="Interactive 3D Delhi University North Campus open world viewport"
       />
 
       {status === "ready" && (
         <>
           <aside className="hud-panel" id="chunk-telemetry-hud">
             <div className="hud-header">
-              <h1 className="hud-title">Open World</h1>
-              <span className="hud-step">PBR · WASM</span>
+              <h1 className="hud-title">Delhi North Campus</h1>
+              <span className="hud-step">WASM · {hud.drawCalls} DRAWS</span>
             </div>
 
             <div className="hud-metrics">
@@ -1011,22 +1285,39 @@ export default function WorldCanvas() {
                 </span>
               </div>
               <div className="metric-item">
-                <span className="metric-label">FPS / Draws</span>
+                <span className="metric-label">FPS / Tris</span>
                 <span className="metric-value" id="hud-perf">
-                  {hud.fps} · {hud.drawCalls} calls
+                  {hud.fps} · {(hud.triangles / 1000).toFixed(1)}k
                 </span>
               </div>
               <div className="metric-item">
-                <span className="metric-label">Trees / Lamps</span>
+                <span className="metric-label">Trees / Props</span>
                 <span className="metric-value" id="hud-entities">
-                  {hud.trees} / {hud.streetlights}
+                  {hud.trees} / {hud.propsTotal}
                 </span>
               </div>
               <div className="metric-item">
-                <span className="metric-label">Tris / Buildings</span>
-                <span className="metric-value" id="hud-triangles">
-                  {(hud.triangles / 1000).toFixed(1)}k · {hud.buildings}
+                <span className="metric-label">Buildings</span>
+                <span className="metric-value" id="hud-buildings">
+                  {hud.buildings}
                 </span>
+              </div>
+            </div>
+
+            <div className="zone-section">
+              <span className="metric-label">Jump to Zone</span>
+              <div className="zone-grid">
+                {Object.entries(ZONES).map(([key, z]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    id={`btn-zone-${key}`}
+                    className="zone-btn"
+                    onClick={() => jumpToZone(key)}
+                  >
+                    {z.label}
+                  </button>
+                ))}
               </div>
             </div>
 
@@ -1053,6 +1344,25 @@ export default function WorldCanvas() {
           </aside>
 
           <div className="hud-actions">
+            <div className="time-toggle" id="time-mode-bar">
+              {(["golden", "noon", "night", "cycle"] as TimeMode[]).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  id={`btn-time-${mode}`}
+                  className={`time-btn${timeMode === mode ? " is-active" : ""}`}
+                  onClick={() => selectTimeMode(mode)}
+                >
+                  {mode === "golden"
+                    ? "Golden"
+                    : mode === "noon"
+                      ? "Noon"
+                      : mode === "night"
+                        ? "Night"
+                        : "Cycle"}
+                </button>
+              ))}
+            </div>
             <button
               type="button"
               id="btn-toggle-bloom"
@@ -1067,41 +1377,26 @@ export default function WorldCanvas() {
               className={`hud-btn${showGrid ? " is-active" : ""}`}
               onClick={toggleGrid}
             >
-              {showGrid ? "Hide Chunk Grid" : "Show Chunk Grid"}
+              {showGrid ? "Hide Grid" : "Grid"}
             </button>
             <button
               type="button"
               id="btn-reset-camera"
               className="hud-btn"
-              onClick={handleReset}
+              onClick={() => jumpToZone("campus")}
             >
-              Reset View
+              Reset
             </button>
           </div>
 
           <div className="hud-controls" id="controls-bar">
-            <span className="control-hint">
-              <span className="keycap">WASD</span> Move
-            </span>
-            <span className="control-hint">
-              <span className="keycap">Drag</span> Look
-            </span>
-            <span className="control-hint">
-              <span className="keycap">Q</span>
-              <span className="keycap">E</span> Height
-            </span>
-            <span className="control-hint">
-              <span className="keycap">Shift</span> Sprint
-            </span>
-            <span className="control-hint">
-              <span className="keycap">B</span> Bloom
-            </span>
-            <span className="control-hint">
-              <span className="keycap">G</span> Grid
-            </span>
-            <span className="control-hint">
-              <span className="keycap">R</span> Reset
-            </span>
+            <span className="control-hint"><span className="keycap">WASD</span> Move</span>
+            <span className="control-hint"><span className="keycap">Drag</span> Look</span>
+            <span className="control-hint"><span className="keycap">Q</span><span className="keycap">E</span> Height</span>
+            <span className="control-hint"><span className="keycap">Shift</span> Sprint</span>
+            <span className="control-hint"><span className="keycap">T</span> Time</span>
+            <span className="control-hint"><span className="keycap">B</span> Bloom</span>
+            <span className="control-hint"><span className="keycap">G</span> Grid</span>
           </div>
         </>
       )}
@@ -1110,9 +1405,9 @@ export default function WorldCanvas() {
         <div className="status-overlay" id="wasm-loading">
           <div className="status-card">
             <div className="status-spinner" />
-            <h1 className="status-title">Synthesizing PBR World & Shaders…</h1>
+            <h1 className="status-title">Loading Delhi North Campus…</h1>
             <p className="status-subtitle">
-              Generating procedural normal maps, streaming 3×3 WASM chunks, and baking golden-hour reflections.
+              Streaming 3×3 chunks, Hindi/English neon signs, Metro viaduct &amp; street-level props.
             </p>
           </div>
         </div>
