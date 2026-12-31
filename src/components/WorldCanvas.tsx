@@ -10,6 +10,15 @@ import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { loadWorldGenWasm } from "@/lib/wasm";
 import { createWorldMaterialSet } from "@/lib/proceduralTextures";
 import {
+  createAiCarGeometry,
+  createAiTailLightGeometry,
+  createPedestrianBodyGeometry,
+  createPedestrianHeadGeometry,
+  createPlayerRig,
+  createVehicleRig,
+  type VehicleRig,
+} from "@/lib/gameEntities";
+import {
   createAcUnitGeometry,
   createAutoRickshawGeometry,
   createBarrierGeometry,
@@ -41,12 +50,13 @@ import {
   targetPhaseForMode,
   type TimeMode,
 } from "@/lib/shaders";
+import MiniMap, { type MiniMapSnapshot } from "@/components/MiniMap";
+import TouchControls, { type TouchInputState } from "@/components/TouchControls";
 import type { WasmChunkManager } from "@/wasm/world_gen";
 
 const CHUNK_SIZE = 200;
 const WORLD_SEED = 20261231;
 
-// Generous fixed capacities for global InstancedMesh batches (1 draw call each!)
 const CAPS = {
   trees: 1400,
   lights: 320,
@@ -62,25 +72,22 @@ const CAPS = {
   acUnits: 420,
   posters: 120,
   metroLights: 180,
+  aiCars: 32,
+  pedestrians: 64,
 };
 
-interface SpawnPreset {
+interface ZonePreset {
   label: string;
   x: number;
-  y: number;
   z: number;
-  yaw: number;
-  pitch: number;
 }
 
-const ZONES: Record<string, SpawnPreset> = {
-  campus: { label: "North Campus", x: 102, y: 26, z: 118, yaw: 0.42, pitch: -0.18 },
-  market: { label: "Kamla Nagar", x: 252, y: 18, z: 114, yaw: 0.65, pitch: -0.14 },
-  metro: { label: "Metro", x: 148, y: 24, z: -48, yaw: 0.92, pitch: -0.16 },
-  ridge: { label: "Ridge & Mandi", x: -96, y: 28, z: 146, yaw: 0.35, pitch: -0.20 },
+const ZONES: Record<string, ZonePreset> = {
+  campus: { label: "North Campus", x: 96, z: 185 },
+  market: { label: "Kamla Nagar", x: 204, z: 120 },
+  metro: { label: "Metro", x: 132, z: -186 },
+  ridge: { label: "Ridge & Mandi", x: -78, z: 186 },
 };
-
-const INITIAL_SPAWN = ZONES.campus;
 
 const FOLIAGE_PALETTE = [
   new THREE.Color(0x3a6935),
@@ -108,9 +115,27 @@ const BIKE_PALETTE = [
 ];
 
 const AUTO_PALETTE = [
-  new THREE.Color(0x2d7d46), // classic Delhi CNG green
-  new THREE.Color(0xe5b82e), // yellow roof accent
+  new THREE.Color(0x2d7d46),
+  new THREE.Color(0xe5b82e),
   new THREE.Color(0x276e3e),
+];
+
+const AI_CAR_PALETTE = [
+  new THREE.Color(0xe5e7eb),
+  new THREE.Color(0xdc2626),
+  new THREE.Color(0x2563eb),
+  new THREE.Color(0x374151),
+  new THREE.Color(0xf59e0b),
+  new THREE.Color(0x0f766e),
+];
+
+const PED_OUTFIT_PALETTE = [
+  new THREE.Color(0xd97706),
+  new THREE.Color(0x0284c7),
+  new THREE.Color(0xbe123c),
+  new THREE.Color(0x15803d),
+  new THREE.Color(0x6d28d9),
+  new THREE.Color(0xe5e7eb),
 ];
 
 interface ChunkCellView {
@@ -123,17 +148,20 @@ interface ChunkCellView {
 interface HudState {
   cx: number;
   cz: number;
-  x: number;
-  y: number;
-  z: number;
   district: string;
   loadedCount: number;
-  buildings: number;
-  trees: number;
-  propsTotal: number;
-  triangles: number;
   drawCalls: number;
   fps: number;
+  inVehicle: boolean;
+  canEnter: boolean;
+  speedKmh: number;
+  cash: number;
+  missionName: string;
+  missionDist: number;
+  missionTime: number;
+  missionPar: number;
+  missionsDone: number;
+  lastPayout: number;
   lastDelta: string;
   cells: ChunkCellView[];
 }
@@ -148,8 +176,6 @@ interface ChunkRawCache {
   indices: Uint32Array[];
   props: Float32Array[];
   district: string;
-  buildings: number;
-  treeCount: number;
   triangles: number;
 }
 
@@ -169,15 +195,10 @@ function createChunkBorderLines(): THREE.LineSegments {
     new THREE.Vector3(0, 0.35, 0),
   ];
   const geo = new THREE.BufferGeometry().setFromPoints(points);
-  const mat = new THREE.LineBasicMaterial({
-    color: 0xffc67d,
-    transparent: true,
-    opacity: 0.72,
-  });
+  const mat = new THREE.LineBasicMaterial({ color: 0xffc67d, transparent: true, opacity: 0.72 });
   return new THREE.LineSegments(geo, mat);
 }
 
-/** Merge a single material slot's chunk-local buffers into ONE world-space BufferGeometry (1 draw call!). */
 function mergeMaterialAcrossChunks(
   chunks: Map<string, ChunkRawCache>,
   matId: number
@@ -201,34 +222,23 @@ function mergeMaterialAcrossChunks(
 
   let vOffset = 0;
   let iOffset = 0;
-
   chunks.forEach((c) => {
     const idx = c.indices[matId];
     if (!idx || idx.length === 0) return;
     const p = c.positions[matId];
-    const n = c.normals[matId];
-    const u = c.uvs[matId];
-    const col = c.colors[matId];
     const ox = c.cx * CHUNK_SIZE;
     const oz = c.cz * CHUNK_SIZE;
     const vBase = vOffset * 3;
-    const uvBase = vOffset * 2;
-    const vCount = p.length / 3;
-
     for (let i = 0; i < p.length; i += 3) {
       posOut[vBase + i] = p[i] + ox;
       posOut[vBase + i + 1] = p[i + 1];
       posOut[vBase + i + 2] = p[i + 2] + oz;
     }
-    normOut.set(n, vBase);
-    uvOut.set(u, uvBase);
-    colOut.set(col, vBase);
-
-    for (let i = 0; i < idx.length; i++) {
-      idxOut[iOffset + i] = idx[i] + vOffset;
-    }
-
-    vOffset += vCount;
+    normOut.set(c.normals[matId], vBase);
+    uvOut.set(c.uvs[matId], vOffset * 2);
+    colOut.set(c.colors[matId], vBase);
+    for (let i = 0; i < idx.length; i++) idxOut[iOffset + i] = idx[i] + vOffset;
+    vOffset += p.length / 3;
     iOffset += idx.length;
   });
 
@@ -249,7 +259,25 @@ export default function WorldCanvas() {
   const timeModeRef = useRef<TimeMode>("golden");
   const gridGroupRef = useRef<THREE.Group | null>(null);
   const bloomPassRef = useRef<UnrealBloomPass | null>(null);
-  const teleportFnRef = useRef<((preset: SpawnPreset) => void) | null>(null);
+  const toggleVehicleRef = useRef<(() => void) | null>(null);
+  const teleportFnRef = useRef<((z: ZonePreset) => void) | null>(null);
+
+  const touchInputRef = useRef<TouchInputState>({
+    steerX: 0,
+    throttleY: 0,
+    sprintOrDrift: false,
+    jump: false,
+  });
+
+  const miniMapRef = useRef<MiniMapSnapshot>({
+    px: 96,
+    pz: 185,
+    camYaw: Math.PI,
+    vehicles: null,
+    aiCars: null,
+    missionX: 100,
+    missionZ: -193,
+  });
 
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [errorMsg, setErrorMsg] = useState<string>("");
@@ -259,17 +287,20 @@ export default function WorldCanvas() {
   const [hud, setHud] = useState<HudState>({
     cx: 0,
     cz: 0,
-    x: INITIAL_SPAWN.x,
-    y: INITIAL_SPAWN.y,
-    z: INITIAL_SPAWN.z,
     district: "North Campus Heritage",
     loadedCount: 0,
-    buildings: 0,
-    trees: 0,
-    propsTotal: 0,
-    triangles: 0,
     drawCalls: 0,
     fps: 60,
+    inVehicle: false,
+    canEnter: true,
+    speedKmh: 0,
+    cash: 500,
+    missionName: "Vishwavidyalaya Metro",
+    missionDist: 378,
+    missionTime: 0,
+    missionPar: 26,
+    missionsDone: 0,
+    lastPayout: 0,
     lastDelta: "Initial 3x3",
     cells: [],
   });
@@ -297,8 +328,12 @@ export default function WorldCanvas() {
     setTimeMode(mode);
   }, []);
 
-  const jumpToZone = useCallback((zoneKey: string) => {
-    const preset = ZONES[zoneKey];
+  const handleToggleVehicle = useCallback(() => {
+    toggleVehicleRef.current?.();
+  }, []);
+
+  const jumpToZone = useCallback((key: string) => {
+    const preset = ZONES[key];
     if (preset) teleportFnRef.current?.(preset);
   }, []);
 
@@ -309,8 +344,6 @@ export default function WorldCanvas() {
     let disposed = false;
     let rafId = 0;
     let manager: WasmChunkManager | null = null;
-    const tBootStart = performance.now();
-
     const isMobile =
       window.matchMedia("(max-width: 768px)").matches ||
       /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
@@ -318,10 +351,21 @@ export default function WorldCanvas() {
     const width = container.clientWidth;
     const height = Math.max(container.clientHeight, 1);
 
-    const renderer = new THREE.WebGLRenderer({
-      antialias: true,
-      powerPreference: "high-performance",
-    });
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+    } catch (err) {
+      const msg = `[Creating WebGLRenderer] ${err instanceof Error ? err.message : String(err)}`;
+      console.error(msg, err);
+      queueMicrotask(() => {
+        if (disposed) return;
+        setErrorMsg(msg);
+        setStatus("error");
+      });
+      return () => {
+        disposed = true;
+      };
+    }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, isMobile ? 1.5 : 2));
     renderer.setSize(width, height);
     renderer.shadowMap.enabled = true;
@@ -335,72 +379,23 @@ export default function WorldCanvas() {
     const fog = new THREE.FogExp2(HORIZON_HAZE_HEX, 0.0034);
     scene.fog = fog;
 
-    const camera = new THREE.PerspectiveCamera(58, width / height, 0.5, 1300);
-    camera.rotation.order = "YXZ";
+    const camera = new THREE.PerspectiveCamera(60, width / height, 0.5, 1300);
 
-    // Atmospheric Rayleigh + Mie scattering sky dome
     const skyGeo = new THREE.SphereGeometry(950, 32, 20);
     const skyMat = createGoldenHourSkyMaterial(GOLDEN_HOUR_SUN_DIR);
     const skyDome = new THREE.Mesh(skyGeo, skyMat);
     scene.add(skyDome);
 
-    // Optional deferred golden-hour PMREM (skipped on software WebGL for instant startup)
-    let envTarget: THREE.WebGLCubeRenderTarget | null = null;
-    let pmremTimer = 0;
-    const isSoftwareWebGL = (() => {
-      try {
-        const gl = renderer.getContext();
-        const dbg = gl.getExtension("WEBGL_debug_renderer_info");
-        if (!dbg) return false;
-        const name = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "");
-        return /swiftshader|llvmpipe|software|mesa offscreen/i.test(name);
-      } catch {
-        return false;
-      }
-    })();
-
-    const bakeDeferredPmrem = () => {
-      if (disposed || isSoftwareWebGL) return;
-      try {
-        const canvas = document.createElement("canvas");
-        canvas.width = 128;
-        canvas.height = 64;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) return;
-        const grad = ctx.createLinearGradient(0, 0, 0, 64);
-        grad.addColorStop(0.0, "#1b335c");
-        grad.addColorStop(0.35, "#6b5670");
-        grad.addColorStop(0.5, "#ff9e5e");
-        grad.addColorStop(1.0, "#45352c");
-        ctx.fillStyle = grad;
-        ctx.fillRect(0, 0, 128, 64);
-
-        const equirect = new THREE.CanvasTexture(canvas);
-        equirect.mapping = THREE.EquirectangularReflectionMapping;
-        equirect.colorSpace = THREE.SRGBColorSpace;
-        equirect.needsUpdate = true;
-
-        const pmrem = new THREE.PMREMGenerator(renderer);
-        envTarget = pmrem.fromEquirectangular(equirect);
-        scene.environment = envTarget.texture;
-        equirect.dispose();
-        pmrem.dispose();
-      } catch {
-        // Non-fatal
-      }
-    };
-
-    // Dynamic lighting rig updated smoothly every frame from AtmosphereState
     const hemiLight = new THREE.HemisphereLight(0x8a7fa6, 0x7c4f31, 0.72);
     scene.add(hemiLight);
 
     const shadowMapSize = isMobile ? 1024 : 2048;
-    const shadowHalf = isMobile ? 140 : 185;
+    const shadowHalf = isMobile ? 120 : 165;
     const sunLight = new THREE.DirectionalLight(0xffa652, 2.95);
     sunLight.castShadow = true;
     sunLight.shadow.mapSize.set(shadowMapSize, shadowMapSize);
     sunLight.shadow.camera.near = 20;
-    sunLight.shadow.camera.far = 560;
+    sunLight.shadow.camera.far = 520;
     sunLight.shadow.camera.left = -shadowHalf;
     sunLight.shadow.camera.right = shadowHalf;
     sunLight.shadow.camera.top = shadowHalf;
@@ -413,20 +408,13 @@ export default function WorldCanvas() {
     const fillLight = new THREE.DirectionalLight(0x6f84c2, 0.56);
     scene.add(fillLight);
 
-    const tPbrStart = performance.now();
     const materialSet = createWorldMaterialSet(renderer, isMobile);
-    const pbrMs = Math.round(performance.now() - tPbrStart);
 
     // Subtle atmospheric sun shafts
     const shaftGroup = new THREE.Group();
     const shaftMat = createSunShaftMaterial();
     const shaftGeo = new THREE.PlaneGeometry(58, 190);
-    const shaftConfigs: Array<[number, number, number, number]> = [
-      [-115, 72, -95, 0.14],
-      [-148, 86, -64, -0.06],
-      [-86, 68, -124, 0.22],
-    ];
-    for (const [sx, sy, sz, rotY] of shaftConfigs) {
+    for (const [sx, sy, sz, rotY] of [[-115, 72, -95, 0.14], [-148, 86, -64, -0.06], [-86, 68, -124, 0.22]]) {
       const plane = new THREE.Mesh(shaftGeo, shaftMat);
       plane.position.set(sx, sy, sz);
       plane.lookAt(0, sy * 0.12, 0);
@@ -436,12 +424,12 @@ export default function WorldCanvas() {
     }
     scene.add(shaftGroup);
 
-    // 10 Merged Static PBR Meshes (1 draw call per material across ALL 9 chunks!)
+    // Static merged world meshes (10 draw calls across all 9 chunks!)
     const staticGroup = new THREE.Group();
     const mergedMeshes: Array<THREE.Mesh | null> = new Array(10).fill(null);
     scene.add(staticGroup);
 
-    // Global InstancedMesh Batches for Delhi street-level density (< 20 draw calls total!)
+    // Global InstancedMesh batches for Delhi street props
     const geos = {
       trunk: createTreeTrunkGeometry(),
       foliage: createTreeFoliageGeometry(),
@@ -461,20 +449,23 @@ export default function WorldCanvas() {
       ac: createAcUnitGeometry(),
       poster: createPosterGeometry(),
       metroLight: createMetroLightGeometry(),
+      aiCar: createAiCarGeometry(),
+      aiTail: createAiTailLightGeometry(),
+      pedBody: createPedestrianBodyGeometry(),
+      pedHead: createPedestrianHeadGeometry(),
     };
     const lightConeMat = createLightConeMaterial();
 
-    const makeInst = (
-      geo: THREE.BufferGeometry,
-      mat: THREE.Material,
-      cap: number,
-      castShadow = false,
-      receiveShadow = false
-    ) => {
+    const aiCarMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.35, metalness: 0.55 });
+    const aiTailMat = new THREE.MeshStandardMaterial({ color: 0xff3b2f, emissive: new THREE.Color(0xff2211), emissiveIntensity: 2.2, toneMapped: false });
+    const pedBodyMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8 });
+    const pedHeadMat = new THREE.MeshStandardMaterial({ color: 0xc99268, roughness: 0.72 });
+
+    const makeInst = (geo: THREE.BufferGeometry, mat: THREE.Material, cap: number, cast = false, recv = false) => {
       const m = new THREE.InstancedMesh(geo, mat, cap);
       m.count = 0;
-      m.castShadow = castShadow;
-      m.receiveShadow = receiveShadow;
+      m.castShadow = cast;
+      m.receiveShadow = recv;
       m.frustumCulled = false;
       scene.add(m);
       return m;
@@ -499,16 +490,47 @@ export default function WorldCanvas() {
       acUnits: makeInst(geos.ac, materialSet.acMaterial, CAPS.acUnits),
       posters: makeInst(geos.poster, materialSet.posterMaterial, CAPS.posters),
       metroLights: makeInst(geos.metroLight, materialSet.metroLightMaterial, CAPS.metroLights),
+      aiCars: makeInst(geos.aiCar, aiCarMat, CAPS.aiCars, true, true),
+      aiTails: makeInst(geos.aiTail, aiTailMat, CAPS.aiCars),
+      pedBodies: makeInst(geos.pedBody, pedBodyMat, CAPS.pedestrians, true),
+      pedHeads: makeInst(geos.pedHead, pedHeadMat, CAPS.pedestrians, true),
     };
     inst.lightCones.renderOrder = 2;
 
-    // Single batched LineSegments for sagging overhead Delhi power cables between utility poles
-    const cableMat = new THREE.LineBasicMaterial({
-      color: 0x1e2228,
-      transparent: true,
-      opacity: 0.72,
-    });
+    const cableMat = new THREE.LineBasicMaterial({ color: 0x1e2228, transparent: true, opacity: 0.72 });
     let cableLines: THREE.LineSegments | null = null;
+
+    // Articulated Player Character + Drivable Indian Vehicle Rigs
+    const playerRig = createPlayerRig();
+    scene.add(playerRig.root);
+    const vehicleRigs: VehicleRig[] = [];
+
+    // Glowing Mission Checkpoint Beacon Pillar + Ground Ring
+    const beaconGeo = new THREE.CylinderGeometry(4.2, 4.2, 46, 20, 1, true);
+    beaconGeo.translate(0, 23, 0);
+    const beaconMat = new THREE.MeshBasicMaterial({
+      color: 0xffcb47,
+      transparent: true,
+      opacity: 0.24,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    const beaconMesh = new THREE.Mesh(beaconGeo, beaconMat);
+    const ringGeo = new THREE.RingGeometry(4.6, 5.6, 28);
+    ringGeo.rotateX(-Math.PI / 2);
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: 0xffd35c,
+      transparent: true,
+      opacity: 0.85,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    const ringMesh = new THREE.Mesh(ringGeo, ringMat);
+    ringMesh.position.y = 0.25;
+    beaconMesh.add(ringMesh);
+    scene.add(beaconMesh);
 
     const gridGroup = new THREE.Group();
     gridGroup.visible = showGridRef.current;
@@ -518,47 +540,34 @@ export default function WorldCanvas() {
     const chunkBorders = new Map<string, THREE.LineSegments>();
     const chunkCache = new Map<string, ChunkRawCache>();
 
-    // HDR EffectComposer post-processing pipeline
+    // HDR EffectComposer post-processing (with safe mobile WebGL fallback)
+    const gl = renderer.getContext();
+    const supportsHalfFloat =
+      renderer.capabilities.isWebGL2 ||
+      Boolean(gl.getExtension("EXT_color_buffer_half_float"));
     const renderTarget = new THREE.WebGLRenderTarget(width, height, {
-      type: THREE.HalfFloatType,
+      type: supportsHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType,
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
     });
     const composer = new EffectComposer(renderer, renderTarget);
     composer.addPass(new RenderPass(scene, camera));
-
-    const bloomRes = new THREE.Vector2(
-      isMobile ? Math.floor(width * 0.5) : width,
-      isMobile ? Math.floor(height * 0.5) : height
-    );
+    const bloomRes = new THREE.Vector2(isMobile ? Math.floor(width * 0.5) : width, isMobile ? Math.floor(height * 0.5) : height);
     const bloomPass = new UnrealBloomPass(bloomRes, 0.48, 0.36, 1.15);
     bloomPass.enabled = bloomEnabledRef.current;
     composer.addPass(bloomPass);
     bloomPassRef.current = bloomPass;
-
     const colorGradePass = new ShaderPass(CinematicColorGradeShader);
     composer.addPass(colorGradePass);
     composer.addPass(new OutputPass());
 
-    // Camera state
-    const pos = new THREE.Vector3(INITIAL_SPAWN.x, INITIAL_SPAWN.y, INITIAL_SPAWN.z);
-    const vel = new THREE.Vector3();
-    let yaw = INITIAL_SPAWN.yaw;
-    let pitch = INITIAL_SPAWN.pitch;
-
-    const syncCamera = () => {
-      camera.position.copy(pos);
-      camera.rotation.set(pitch, yaw, 0, "YXZ");
-    };
-    syncCamera();
-
-    teleportFnRef.current = (preset: SpawnPreset) => {
-      pos.set(preset.x, preset.y, preset.z);
-      vel.set(0, 0, 0);
-      yaw = preset.yaw;
-      pitch = preset.pitch;
-      syncCamera();
-    };
+    // Third-person orbit camera state
+    let camYaw = Math.PI;
+    let camPitch = 0.28;
+    const camPosSmooth = new THREE.Vector3(96, 5.5, 176);
+    const camTargetSmooth = new THREE.Vector3(96, 2.0, 185);
+    const desiredCamPos = new THREE.Vector3();
+    const desiredTarget = new THREE.Vector3();
 
     const keys = new Set<string>();
     let isDragging = false;
@@ -570,7 +579,18 @@ export default function WorldCanvas() {
     let lastCenterX = 0;
     let lastCenterZ = 0;
     let activeSceneCalls = 0;
-    let activePropsTotal = 0;
+    let toastAmount = 0;
+    let toastUntil = 0;
+
+    toggleVehicleRef.current = () => {
+      if (!manager) return;
+      manager.toggle_vehicle();
+    };
+
+    teleportFnRef.current = (preset: ZonePreset) => {
+      if (!manager) return;
+      manager.teleport_player(preset.x, preset.z);
+    };
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].includes(e.code)) {
@@ -578,7 +598,8 @@ export default function WorldCanvas() {
       }
       if (e.code === "KeyG" && !e.repeat) return toggleGrid();
       if (e.code === "KeyB" && !e.repeat) return toggleBloom();
-      if (e.code === "KeyR" && !e.repeat) return teleportFnRef.current?.(INITIAL_SPAWN);
+      if ((e.code === "KeyF" || e.code === "KeyE") && !e.repeat) return toggleVehicleRef.current?.();
+      if (e.code === "KeyR" && !e.repeat) return teleportFnRef.current?.(ZONES.campus);
       if (e.code === "KeyT" && !e.repeat) {
         const order: TimeMode[] = ["golden", "noon", "night", "cycle"];
         const next = order[(order.indexOf(timeModeRef.current) + 1) % order.length];
@@ -589,10 +610,7 @@ export default function WorldCanvas() {
       keys.add(e.code);
     };
     const onKeyUp = (e: KeyboardEvent) => keys.delete(e.code);
-    const onBlur = () => {
-      keys.clear();
-      isDragging = false;
-    };
+    const onBlur = () => { keys.clear(); isDragging = false; };
     const onPointerDown = (e: PointerEvent) => {
       isDragging = true;
       lastPX = e.clientX;
@@ -601,8 +619,8 @@ export default function WorldCanvas() {
     };
     const onPointerMove = (e: PointerEvent) => {
       if (!isDragging) return;
-      yaw -= (e.clientX - lastPX) * 0.0042;
-      pitch = Math.max(-Math.PI * 0.47, Math.min(Math.PI * 0.47, pitch - (e.clientY - lastPY) * 0.0042));
+      camYaw -= (e.clientX - lastPX) * 0.0052;
+      camPitch = Math.max(0.08, Math.min(0.85, camPitch + (e.clientY - lastPY) * 0.004));
       lastPX = e.clientX;
       lastPY = e.clientY;
     };
@@ -611,12 +629,6 @@ export default function WorldCanvas() {
       if (renderer.domElement.hasPointerCapture(e.pointerId)) {
         renderer.domElement.releasePointerCapture(e.pointerId);
       }
-    };
-    const onWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      const fwd = new THREE.Vector3(0, 0, -1).applyEuler(camera.rotation);
-      pos.addScaledVector(fwd, -e.deltaY * 0.14);
-      pos.y = Math.max(2.2, Math.min(260, pos.y));
     };
     const onResize = () => {
       if (!container) return;
@@ -637,7 +649,6 @@ export default function WorldCanvas() {
     renderer.domElement.addEventListener("pointermove", onPointerMove);
     renderer.domElement.addEventListener("pointerup", onPointerUp);
     renderer.domElement.addEventListener("pointercancel", onPointerUp);
-    renderer.domElement.addEventListener("wheel", onWheel, { passive: false });
 
     const dummy = new THREE.Object3D();
     const tint = new THREE.Color();
@@ -655,13 +666,12 @@ export default function WorldCanvas() {
         if (!mergedGeo) continue;
         const m = new THREE.Mesh(mergedGeo, materialSet.chunkMaterials[matId]);
         m.receiveShadow = matId !== 9;
-        m.castShadow = matId >= 2 && matId <= 7; // buildings, pillars, viaduct & walls cast crisp shadows
+        m.castShadow = matId >= 2 && matId <= 7;
         staticGroup.add(m);
         mergedMeshes[matId] = m;
         staticCount += 1;
       }
 
-      // Rebuild all 18 global InstancedMesh batches + sagging power cable LineSegments
       let nTree = 0, nLight = 0, nAuto = 0, nBike = 0, nCart = 0, nBulb = 0;
       let nPole = 0, nTank = 0, nBar = 0, nStall = 0, nBus = 0, nRock = 0;
       let nAc = 0, nPost = 0, nMetro = 0;
@@ -671,11 +681,9 @@ export default function WorldCanvas() {
         const ox = c.cx * CHUNK_SIZE;
         const oz = c.cz * CHUNK_SIZE;
 
-        // 0: Trees (stride 6)
         const tr = c.props[0];
         for (let i = 0; i < tr.length && nTree < CAPS.trees; i += 6) {
-          const s = tr[i + 3];
-          const ts = tr[i + 5];
+          const s = tr[i + 3], ts = tr[i + 5];
           dummy.position.set(ox + tr[i], tr[i + 1], oz + tr[i + 2]);
           dummy.rotation.set(0, tr[i + 4], 0);
           dummy.scale.set(s, s * (0.92 + ts * 0.2), s);
@@ -688,7 +696,6 @@ export default function WorldCanvas() {
           nTree++;
         }
 
-        // 1: Streetlights + cones (stride 5)
         const sl = c.props[1];
         for (let i = 0; i < sl.length && nLight < CAPS.lights; i += 5) {
           dummy.position.set(ox + sl[i], sl[i + 1], oz + sl[i + 2]);
@@ -701,7 +708,6 @@ export default function WorldCanvas() {
           nLight++;
         }
 
-        // 2: Auto-rickshaws (stride 5)
         const au = c.props[2];
         for (let i = 0; i < au.length && nAuto < CAPS.autos; i += 5) {
           dummy.position.set(ox + au[i], au[i + 1], oz + au[i + 2]);
@@ -713,7 +719,6 @@ export default function WorldCanvas() {
           nAuto++;
         }
 
-        // 3: Parked bikes & scooters (stride 5)
         const bk = c.props[3];
         for (let i = 0; i < bk.length && nBike < CAPS.bikes; i += 5) {
           dummy.position.set(ox + bk[i], bk[i + 1], oz + bk[i + 2]);
@@ -725,7 +730,6 @@ export default function WorldCanvas() {
           nBike++;
         }
 
-        // 4: Chai tapris & momo carts + hanging glowing bulbs (stride 5)
         const ct = c.props[4];
         for (let i = 0; i < ct.length && nCart < CAPS.carts; i += 5) {
           dummy.position.set(ox + ct[i], ct[i + 1], oz + ct[i + 2]);
@@ -736,18 +740,13 @@ export default function WorldCanvas() {
           tint.setHex(ct[i + 4] > 0.5 ? 0x9c6238 : 0x7b4f32);
           inst.carts.setColorAt(nCart, tint);
           nCart++;
-          if (nBulb < CAPS.carts + CAPS.stalls) {
-            inst.cartBulbs.setMatrixAt(nBulb++, dummy.matrix);
-          }
+          if (nBulb < CAPS.carts + CAPS.stalls) inst.cartBulbs.setMatrixAt(nBulb++, dummy.matrix);
         }
 
-        // 5: Utility poles + sagging overhead power cables (stride 5)
         const pl = c.props[5];
         const polePts: Array<[number, number, number]> = [];
         for (let i = 0; i < pl.length && nPole < CAPS.poles; i += 5) {
-          const px = ox + pl[i];
-          const py = pl[i + 1];
-          const pz = oz + pl[i + 2];
+          const px = ox + pl[i], py = pl[i + 1], pz = oz + pl[i + 2];
           dummy.position.set(px, py, pz);
           dummy.rotation.set(0, Math.atan2(-pl[i + 4], pl[i + 3]), 0);
           dummy.scale.set(1, 1, 1);
@@ -755,29 +754,22 @@ export default function WorldCanvas() {
           inst.poles.setMatrixAt(nPole++, dummy.matrix);
           polePts.push([px, py + 8.2, pz]);
         }
-        // Connect pairs on same street edge with catenary sag segments
         for (let i = 0; i < polePts.length; i++) {
           for (let j = i + 1; j < polePts.length; j++) {
-            const a = polePts[i];
-            const b = polePts[j];
+            const a = polePts[i], b = polePts[j];
             const d = Math.hypot(a[0] - b[0], a[2] - b[2]);
             if (d > 20 && d < 66 && (Math.abs(a[0] - b[0]) < 2.0 || Math.abs(a[2] - b[2]) < 2.0)) {
-              const segs = 4;
-              for (let s = 0; s < segs; s++) {
-                const t0 = s / segs;
-                const t1 = (s + 1) / segs;
-                const sag0 = -Math.sin(t0 * Math.PI) * 1.35;
-                const sag1 = -Math.sin(t1 * Math.PI) * 1.35;
+              for (let s = 0; s < 4; s++) {
+                const t0 = s / 4, t1 = (s + 1) / 4;
                 cableVerts.push(
-                  a[0] + (b[0] - a[0]) * t0, a[1] + sag0, a[2] + (b[2] - a[2]) * t0,
-                  a[0] + (b[0] - a[0]) * t1, a[1] + sag1, a[2] + (b[2] - a[2]) * t1
+                  a[0] + (b[0] - a[0]) * t0, a[1] - Math.sin(t0 * Math.PI) * 1.35, a[2] + (b[2] - a[2]) * t0,
+                  a[0] + (b[0] - a[0]) * t1, a[1] - Math.sin(t1 * Math.PI) * 1.35, a[2] + (b[2] - a[2]) * t1
                 );
               }
             }
           }
         }
 
-        // 6: Rooftop water tanks (stride 4)
         const tk = c.props[6];
         for (let i = 0; i < tk.length && nTank < CAPS.tanks; i += 4) {
           const s = tk[i + 3];
@@ -788,7 +780,6 @@ export default function WorldCanvas() {
           inst.tanks.setMatrixAt(nTank++, dummy.matrix);
         }
 
-        // 7: Jersey barriers (0) & dustbins (1) (stride 5)
         const br = c.props[7];
         for (let i = 0; i < br.length && nBar < CAPS.barriers; i += 5) {
           const isBin = br[i + 4] > 0.5;
@@ -802,7 +793,6 @@ export default function WorldCanvas() {
           nBar++;
         }
 
-        // 8: Sabzi Mandi colorful tarp stalls (stride 5)
         const st = c.props[8];
         for (let i = 0; i < st.length && nStall < CAPS.stalls; i += 5) {
           dummy.position.set(ox + st[i], st[i + 1], oz + st[i + 2]);
@@ -819,7 +809,6 @@ export default function WorldCanvas() {
           }
         }
 
-        // 9: DTC Bus stops (stride 4)
         const bs = c.props[9];
         for (let i = 0; i < bs.length && nBus < CAPS.busStops; i += 4) {
           dummy.position.set(ox + bs[i], bs[i + 1], oz + bs[i + 2]);
@@ -829,7 +818,6 @@ export default function WorldCanvas() {
           inst.busStops.setMatrixAt(nBus++, dummy.matrix);
         }
 
-        // 10: Kamla Nehru Ridge quartzite rocks (stride 5)
         const rk = c.props[10];
         for (let i = 0; i < rk.length && nRock < CAPS.rocks; i += 5) {
           const s = rk[i + 3];
@@ -840,7 +828,6 @@ export default function WorldCanvas() {
           inst.rocks.setMatrixAt(nRock++, dummy.matrix);
         }
 
-        // 11: Split AC compressor units (stride 5)
         const ac = c.props[11];
         for (let i = 0; i < ac.length && nAc < CAPS.acUnits; i += 5) {
           const s = ac[i + 4];
@@ -851,7 +838,6 @@ export default function WorldCanvas() {
           inst.acUnits.setMatrixAt(nAc++, dummy.matrix);
         }
 
-        // 12: Weathered posters/graffiti decals (stride 5)
         const ps = c.props[12];
         for (let i = 0; i < ps.length && nPost < CAPS.posters; i += 5) {
           dummy.position.set(ox + ps[i], ps[i + 1], oz + ps[i + 2]);
@@ -861,7 +847,6 @@ export default function WorldCanvas() {
           inst.posters.setMatrixAt(nPost++, dummy.matrix);
         }
 
-        // 13: Metro station platform lights (stride 5)
         const ml = c.props[13];
         for (let i = 0; i < ml.length && nMetro < CAPS.metroLights; i += 5) {
           dummy.position.set(ox + ml[i], ml[i + 1], oz + ml[i + 2]);
@@ -872,33 +857,20 @@ export default function WorldCanvas() {
         }
       });
 
-      const counts: Array<[THREE.InstancedMesh, number]> = [
-        [inst.trunks, nTree],
-        [inst.foliage, nTree],
-        [inst.lampPoles, nLight],
-        [inst.lampBulbs, nLight],
-        [inst.lightCones, nLight],
-        [inst.autos, nAuto],
-        [inst.bikes, nBike],
-        [inst.carts, nCart],
-        [inst.cartBulbs, nBulb],
-        [inst.poles, nPole],
-        [inst.tanks, nTank],
-        [inst.barriers, nBar],
-        [inst.stalls, nStall],
-        [inst.busStops, nBus],
-        [inst.rocks, nRock],
-        [inst.acUnits, nAc],
-        [inst.posters, nPost],
-        [inst.metroLights, nMetro],
+      const sets: Array<[THREE.InstancedMesh, number]> = [
+        [inst.trunks, nTree], [inst.foliage, nTree],
+        [inst.lampPoles, nLight], [inst.lampBulbs, nLight], [inst.lightCones, nLight],
+        [inst.autos, nAuto], [inst.bikes, nBike], [inst.carts, nCart], [inst.cartBulbs, nBulb],
+        [inst.poles, nPole], [inst.tanks, nTank], [inst.barriers, nBar],
+        [inst.stalls, nStall], [inst.busStops, nBus], [inst.rocks, nRock],
+        [inst.acUnits, nAc], [inst.posters, nPost], [inst.metroLights, nMetro],
       ];
-
-      let activeInstCalls = 0;
-      for (const [m, count] of counts) {
+      let instCount = 0;
+      for (const [m, count] of sets) {
         m.count = count;
         m.instanceMatrix.needsUpdate = true;
         if (m.instanceColor) m.instanceColor.needsUpdate = true;
-        if (count > 0) activeInstCalls += 1;
+        if (count > 0) instCount += 1;
       }
 
       if (cableLines) {
@@ -912,22 +884,20 @@ export default function WorldCanvas() {
         cableLines = new THREE.LineSegments(cGeo, cableMat);
         cableLines.frustumCulled = false;
         scene.add(cableLines);
-        activeInstCalls += 1;
+        instCount += 1;
       }
 
-      activePropsTotal = nAuto + nBike + nCart + nPole + nTank + nBar + nStall + nBus + nRock + nAc + nPost;
-      activeSceneCalls = staticCount + activeInstCalls + 2; // + sky + shafts
+      activeSceneCalls = staticCount + instCount + 14; // + AI, peds, vehicles, player, beacon, sky, shafts
     };
 
-    const streamChunks = (mgr: WasmChunkManager) => {
-      const delta = mgr.update(pos.x, pos.z);
+    const streamChunks = (mgr: WasmChunkManager, px: number, pz: number) => {
+      const delta = mgr.update(px, pz);
       const changed = delta.changed;
       const centerX = delta.center_x;
       const centerZ = delta.center_z;
       const added = delta.added_coords;
       const removed = delta.removed_coords;
       delta.free();
-
       if (!changed) return;
 
       lastCenterX = centerX;
@@ -946,8 +916,7 @@ export default function WorldCanvas() {
 
       const newSet = new Set<string>();
       for (let i = 0; i < added.length; i += 2) {
-        const ax = added[i];
-        const az = added[i + 1];
+        const ax = added[i], az = added[i + 1];
         const key = chunkKey(ax, az);
         newSet.add(key);
 
@@ -971,25 +940,12 @@ export default function WorldCanvas() {
             colors.push(new Float32Array(0));
           }
         }
-
         const props: Float32Array[] = [];
-        for (let pid = 0; pid < 14; pid++) {
-          props.push(mgr.get_chunk_props(ax, az, pid));
-        }
-
+        for (let pid = 0; pid < 14; pid++) props.push(mgr.get_chunk_props(ax, az, pid));
         const stats = mgr.get_chunk_stats(ax, az);
         chunkCache.set(key, {
-          cx: ax,
-          cz: az,
-          positions,
-          normals,
-          uvs,
-          colors,
-          indices,
-          props,
+          cx: ax, cz: az, positions, normals, uvs, colors, indices, props,
           district: stats?.district ?? "North Campus Heritage",
-          buildings: stats?.building_count ?? 0,
-          treeCount: stats?.tree_count ?? 0,
           triangles: stats?.triangle_count ?? 0,
         });
         stats?.free();
@@ -1003,9 +959,8 @@ export default function WorldCanvas() {
       rebuildMergedWorld();
       recentNewKeys = newSet;
       newHighlightUntil = performance.now() + 1400;
-      const addedCount = added.length / 2;
-      const removedCount = removed.length / 2;
-      lastDeltaLabel = removedCount > 0 ? `+${addedCount} / -${removedCount} chunks` : `+${addedCount} initial`;
+      const ac = added.length / 2, rc = removed.length / 2;
+      lastDeltaLabel = rc > 0 ? `+${ac} / -${rc} chunks` : `+${ac} initial`;
     };
 
     const atmo = createAtmosphereState();
@@ -1021,7 +976,6 @@ export default function WorldCanvas() {
         if (diff < -0.5) diff += 1;
         cyclePhase = (cyclePhase + diff * Math.min(1, dt * 3.8) + 1) % 1;
       }
-
       evaluateAtmosphere(cyclePhase, atmo);
 
       skyMat.uniforms.uSunDir.value.copy(atmo.sunDir);
@@ -1060,52 +1014,6 @@ export default function WorldCanvas() {
       colorGradePass.uniforms.uVignetteStrength.value = atmo.vignette;
     };
 
-    const publishHud = (fps: number) => {
-      let totalBuildings = 0;
-      let totalTrees = 0;
-      let totalTriangles = 0;
-      chunkCache.forEach((c) => {
-        totalBuildings += c.buildings;
-        totalTrees += c.treeCount;
-        totalTriangles += c.triangles;
-      });
-      const active = chunkCache.get(chunkKey(lastCenterX, lastCenterZ));
-      const highlightActive = performance.now() < newHighlightUntil;
-      const cells: ChunkCellView[] = [];
-      for (let dz = -1; dz <= 1; dz++) {
-        for (let dx = -1; dx <= 1; dx++) {
-          const cx = lastCenterX + dx;
-          const cz = lastCenterZ + dz;
-          cells.push({
-            cx,
-            cz,
-            isCenter: dx === 0 && dz === 0,
-            isNew: highlightActive && recentNewKeys.has(chunkKey(cx, cz)),
-          });
-        }
-      }
-      setHud({
-        cx: lastCenterX,
-        cz: lastCenterZ,
-        x: pos.x,
-        y: pos.y,
-        z: pos.z,
-        district: active?.district ?? "North Campus Heritage",
-        loadedCount: chunkCache.size,
-        buildings: totalBuildings,
-        trees: totalTrees,
-        propsTotal: activePropsTotal,
-        triangles: totalTriangles,
-        drawCalls: activeSceneCalls,
-        fps,
-        lastDelta: lastDeltaLabel,
-        cells,
-      });
-    };
-
-    const forwardVec = new THREE.Vector3();
-    const rightVec = new THREE.Vector3();
-    const moveDir = new THREE.Vector3();
     const shadowTexelWorld = (shadowHalf * 2) / shadowMapSize;
     let prevTime = performance.now();
     let frameCount = 0;
@@ -1129,77 +1037,240 @@ export default function WorldCanvas() {
         fpsAccum = 0;
       }
 
-      const sinY = Math.sin(yaw);
-      const cosY = Math.cos(yaw);
-      forwardVec.set(-sinY, 0, -cosY);
-      rightVec.set(cosY, 0, -sinY);
-      moveDir.set(0, 0, 0);
-      if (keys.has("KeyW") || keys.has("ArrowUp")) moveDir.add(forwardVec);
-      if (keys.has("KeyS") || keys.has("ArrowDown")) moveDir.sub(forwardVec);
-      if (keys.has("KeyD") || keys.has("ArrowRight")) moveDir.add(rightVec);
-      if (keys.has("KeyA") || keys.has("ArrowLeft")) moveDir.sub(rightVec);
-      if (keys.has("KeyE") || keys.has("Space")) moveDir.y += 1;
-      if (keys.has("KeyQ") || keys.has("KeyC")) moveDir.y -= 1;
+      if (manager) {
+        // Combine keyboard + mobile touch inputs
+        const kbX = (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0) - (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
+        const kbY = (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0) - (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0);
+        const t = touchInputRef.current;
+        const inputX = Math.max(-1, Math.min(1, kbX + t.steerX));
+        const inputY = Math.max(-1, Math.min(1, kbY + t.throttleY));
+        const sprintOrDrift = keys.has("ShiftLeft") || keys.has("ShiftRight") || keys.has("Space") || t.sprintOrDrift;
+        const jump = keys.has("Space") || t.jump;
 
-      const sprint = keys.has("ShiftLeft") || keys.has("ShiftRight") ? 3.2 : 1.0;
-      if (moveDir.lengthSq() > 0) moveDir.normalize().multiplyScalar(52 * sprint);
-      vel.lerp(moveDir, 1 - Math.exp(-8.5 * dt));
-      pos.addScaledVector(vel, dt);
-      pos.y = Math.max(2.2, Math.min(260, pos.y));
+        manager.step_physics(dt, inputX, inputY, camYaw, sprintOrDrift, jump);
 
-      syncCamera();
+        // Read Rust physics snapshots
+        const pState = manager.get_player_state();
+        const px = pState[0], py = pState[1], pz = pState[2], pYaw = pState[3];
+        const pSpeed = pState[4], pAnim = pState[5];
+        const inVehicleIdx = pState[7];
+        const nearestVehDist = pState[8];
+        const inVehicle = inVehicleIdx >= 0;
+
+        // Sync third-person player rig
+        playerRig.root.visible = !inVehicle;
+        if (!inVehicle) {
+          playerRig.root.position.set(px, py, pz);
+          playerRig.root.rotation.y = pYaw;
+          const swing = pSpeed > 0.35 ? Math.sin(pAnim) * Math.min(0.75, pSpeed * 0.085) : 0;
+          playerRig.leftLeg.rotation.x = swing;
+          playerRig.rightLeg.rotation.x = -swing;
+          playerRig.leftArm.rotation.x = -swing * 0.75;
+          playerRig.rightArm.rotation.x = swing * 0.75;
+        }
+
+        // Sync drivable Indian vehicle rigs
+        const vState = manager.get_vehicles_state();
+        const vCount = vState.length / 11;
+        while (vehicleRigs.length < vCount) {
+          const rig = createVehicleRig(vState[vehicleRigs.length * 11]);
+          scene.add(rig.root);
+          vehicleRigs.push(rig);
+        }
+        let activeVehYaw = pYaw;
+        for (let i = 0; i < vCount; i++) {
+          const base = i * 11;
+          const vx = vState[base + 1], vy = vState[base + 2], vz = vState[base + 3];
+          const vYaw = vState[base + 4], steer = vState[base + 6], spin = vState[base + 7];
+          const pitch = vState[base + 8], roll = vState[base + 9], braking = vState[base + 10] > 0.5;
+          const rig = vehicleRigs[i];
+          rig.root.position.set(vx, vy, vz);
+          rig.root.rotation.y = vYaw;
+          rig.bodyTilt.rotation.x = pitch;
+          rig.bodyTilt.rotation.z = roll;
+          rig.tailLightMat.emissiveIntensity = braking ? 4.4 : 1.5;
+          for (const w of rig.wheels) w.rotation.x = -spin;
+          for (const fp of rig.frontPivots) fp.rotation.y = steer;
+          if (i === inVehicleIdx) activeVehYaw = vYaw;
+        }
+
+        // Sync AI traffic InstancedMeshes
+        const aiState = manager.get_ai_cars_state();
+        let nAi = 0;
+        for (let i = 0; i < aiState.length && nAi < CAPS.aiCars; i += 6) {
+          dummy.position.set(aiState[i], aiState[i + 1], aiState[i + 2]);
+          dummy.rotation.set(0, aiState[i + 3], 0);
+          dummy.scale.set(1, 1, 1);
+          dummy.updateMatrix();
+          inst.aiCars.setMatrixAt(nAi, dummy.matrix);
+          inst.aiTails.setMatrixAt(nAi, dummy.matrix);
+          inst.aiCars.setColorAt(nAi, AI_CAR_PALETTE[Math.floor(aiState[i + 4]) % AI_CAR_PALETTE.length]);
+          nAi++;
+        }
+        inst.aiCars.count = nAi;
+        inst.aiTails.count = nAi;
+        inst.aiCars.instanceMatrix.needsUpdate = true;
+        inst.aiTails.instanceMatrix.needsUpdate = true;
+        if (inst.aiCars.instanceColor) inst.aiCars.instanceColor.needsUpdate = true;
+
+        // Sync walking campus pedestrians InstancedMeshes
+        const pedState = manager.get_pedestrians_state();
+        let nPed = 0;
+        for (let i = 0; i < pedState.length && nPed < CAPS.pedestrians; i += 6) {
+          const bob = Math.abs(Math.sin(pedState[i + 4])) * 0.08;
+          dummy.position.set(pedState[i], pedState[i + 1] + bob, pedState[i + 2]);
+          dummy.rotation.set(0, pedState[i + 3], 0);
+          dummy.scale.set(1, 1, 1);
+          dummy.updateMatrix();
+          inst.pedBodies.setMatrixAt(nPed, dummy.matrix);
+          inst.pedHeads.setMatrixAt(nPed, dummy.matrix);
+          inst.pedBodies.setColorAt(nPed, PED_OUTFIT_PALETTE[Math.floor(pedState[i + 5]) % PED_OUTFIT_PALETTE.length]);
+          nPed++;
+        }
+        inst.pedBodies.count = nPed;
+        inst.pedHeads.count = nPed;
+        inst.pedBodies.instanceMatrix.needsUpdate = true;
+        inst.pedHeads.instanceMatrix.needsUpdate = true;
+        if (inst.pedBodies.instanceColor) inst.pedBodies.instanceColor.needsUpdate = true;
+
+        // Sync mission checkpoint beacon
+        const m = manager.get_mission_state();
+        const mx = m.x, mz = m.z, mName = m.name, mPar = m.par_time, mElapsed = m.elapsed;
+        const mCash = m.cash, mDone = m.completed, mPayout = m.last_payout;
+        m.free();
+
+        if (mPayout > 0) {
+          toastAmount = mPayout;
+          toastUntil = now + 2600;
+        }
+        beaconMesh.position.set(mx, 0, mz);
+        ringMesh.scale.setScalar(1.0 + Math.sin(elapsed * 4.5) * 0.08);
+        beaconMat.opacity = 0.22 + Math.sin(elapsed * 3.0) * 0.06;
+
+        // Gently auto-follow vehicle heading when driving & not dragging camera
+        if (inVehicle && !isDragging && Math.abs(pSpeed) > 1.5) {
+          let diff = activeVehYaw - camYaw;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          camYaw += diff * (1 - Math.exp(-3.4 * dt));
+        }
+
+        // Smooth third-person follow camera
+        const followDist = inVehicle ? 9.4 + Math.min(3.5, pSpeed * 0.09) : 6.4;
+        const followHeight = inVehicle ? 2.4 : 1.7;
+        desiredTarget.set(px, py + followHeight, pz);
+        desiredCamPos.set(
+          px + Math.sin(camYaw) * Math.cos(camPitch) * followDist,
+          py + followHeight + Math.sin(camPitch) * followDist,
+          pz + Math.cos(camYaw) * Math.cos(camPitch) * followDist
+        );
+        const lerpF = 1 - Math.exp(-10.0 * dt);
+        camTargetSmooth.lerp(desiredTarget, lerpF);
+        camPosSmooth.lerp(desiredCamPos, lerpF);
+        camera.position.copy(camPosSmooth);
+        camera.lookAt(camTargetSmooth);
+
+        // Stream chunks seamlessly around player
+        streamChunks(manager, px, pz);
+
+        // Update circular MiniMap snapshot directly (zero React re-render overhead!)
+        miniMapRef.current.px = px;
+        miniMapRef.current.pz = pz;
+        miniMapRef.current.camYaw = camYaw;
+        miniMapRef.current.vehicles = vState;
+        miniMapRef.current.aiCars = aiState;
+        miniMapRef.current.missionX = mx;
+        miniMapRef.current.missionZ = mz;
+
+        skyDome.position.set(px, 0, pz);
+        shaftGroup.position.set(px, 0, pz);
+        shaftMat.uniforms.uTime.value = elapsed;
+        const snapX = Math.floor(px / shadowTexelWorld) * shadowTexelWorld;
+        const snapZ = Math.floor(pz / shadowTexelWorld) * shadowTexelWorld;
+        sunLight.position.set(snapX + atmo.sunDir.x * 240, atmo.sunDir.y * 240, snapZ + atmo.sunDir.z * 240);
+        sunLight.target.position.set(snapX, 0, snapZ);
+        sunLight.target.updateMatrixWorld();
+
+        if (now - lastHudUpdate > 140) {
+          lastHudUpdate = now;
+          const active = chunkCache.get(chunkKey(lastCenterX, lastCenterZ));
+          const highlightActive = now < newHighlightUntil;
+          const cells: ChunkCellView[] = [];
+          for (let dz = -1; dz <= 1; dz++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              const cx = lastCenterX + dx, cz = lastCenterZ + dz;
+              cells.push({ cx, cz, isCenter: dx === 0 && dz === 0, isNew: highlightActive && recentNewKeys.has(chunkKey(cx, cz)) });
+            }
+          }
+          setHud({
+            cx: lastCenterX,
+            cz: lastCenterZ,
+            district: active?.district ?? "North Campus Heritage",
+            loadedCount: chunkCache.size,
+            drawCalls: activeSceneCalls,
+            fps: lastFps,
+            inVehicle,
+            canEnter: !inVehicle && nearestVehDist >= 0 && nearestVehDist < 6.5,
+            speedKmh: Math.round(pSpeed * 3.6),
+            cash: mCash,
+            missionName: mName,
+            missionDist: Math.round(Math.hypot(mx - px, mz - pz)),
+            missionTime: mElapsed,
+            missionPar: mPar,
+            missionsDone: mDone,
+            lastPayout: now < toastUntil ? toastAmount : 0,
+            lastDelta: lastDeltaLabel,
+            cells,
+          });
+        }
+      }
+
       applyAtmosphere(dt);
-
-      skyDome.position.set(pos.x, 0, pos.z);
-      shaftGroup.position.set(pos.x, 0, pos.z);
-      shaftMat.uniforms.uTime.value = elapsed;
-
-      const snapX = Math.floor(pos.x / shadowTexelWorld) * shadowTexelWorld;
-      const snapZ = Math.floor(pos.z / shadowTexelWorld) * shadowTexelWorld;
-      sunLight.position.set(snapX + atmo.sunDir.x * 260, atmo.sunDir.y * 260, snapZ + atmo.sunDir.z * 260);
-      sunLight.target.position.set(snapX, 0, snapZ);
-      sunLight.target.updateMatrixWorld();
-
-      if (manager) streamChunks(manager);
-
       renderer.info.reset();
       composer.render();
+    };
 
-      if (now - lastHudUpdate > 140) {
-        lastHudUpdate = now;
-        publishHud(lastFps);
-      }
+    let initStage = "Fetching WASM binary";
+    const tBootStart = performance.now();
+    const reportError = (stage: string, err: unknown) => {
+      if (disposed) return;
+      const detail = err instanceof Error ? err.message : String(err);
+      const message = `[${stage}] ${detail}`;
+      console.error("World Engine init error:", message, err);
+      setErrorMsg(message);
+      setStatus("error");
     };
 
     loadWorldGenWasm()
       .then((wasm) => {
         if (disposed) return;
-        manager = new wasm.WasmChunkManager(WORLD_SEED);
-        streamChunks(manager);
-        applyAtmosphere(0);
-        renderer.info.reset();
-        composer.render();
-        publishHud(60);
-        setStatus("ready");
-        const totalMs = Math.round(performance.now() - tBootStart);
-        console.info(`[OpenWorld Delhi] Ready in ${totalMs}ms (PBR: ${pbrMs}ms, sceneDraws: ${activeSceneCalls})`);
-        if (!isSoftwareWebGL) {
-          pmremTimer = window.setTimeout(bakeDeferredPmrem, 120);
+        try {
+          initStage = "Constructing WasmChunkManager & Rapier3D";
+          manager = new wasm.WasmChunkManager(WORLD_SEED);
+          initStage = "Streaming initial 3×3 chunks & center colliders";
+          streamChunks(manager, ZONES.campus.x, ZONES.campus.z);
+          initStage = "Configuring atmosphere & first render";
+          applyAtmosphere(0);
+          renderer.info.reset();
+          composer.render();
+          setStatus("ready");
+          console.info(
+            `[OpenWorld] Ready in ${Math.round(performance.now() - tBootStart)}ms (draws: ${activeSceneCalls})`
+          );
+          prevTime = performance.now();
+          rafId = requestAnimationFrame(tick);
+        } catch (err) {
+          reportError(initStage, err);
         }
-        prevTime = performance.now();
-        rafId = requestAnimationFrame(tick);
       })
       .catch((err) => {
-        if (disposed) return;
-        console.error("Failed to initialize Rust WASM ChunkManager:", err);
-        setErrorMsg(err instanceof Error ? err.message : "Unable to load world_gen WebAssembly module.");
-        setStatus("error");
+        reportError(initStage, err);
       });
 
     return () => {
       disposed = true;
       cancelAnimationFrame(rafId);
-      if (pmremTimer) window.clearTimeout(pmremTimer);
+      toggleVehicleRef.current = null;
       teleportFnRef.current = null;
       gridGroupRef.current = null;
       bloomPassRef.current = null;
@@ -1212,36 +1283,21 @@ export default function WorldCanvas() {
       renderer.domElement.removeEventListener("pointermove", onPointerMove);
       renderer.domElement.removeEventListener("pointerup", onPointerUp);
       renderer.domElement.removeEventListener("pointercancel", onPointerUp);
-      renderer.domElement.removeEventListener("wheel", onWheel);
 
-      mergedMeshes.forEach((m) => {
-        if (m) {
-          staticGroup.remove(m);
-          m.geometry.dispose();
-        }
-      });
-      if (cableLines) {
-        scene.remove(cableLines);
-        cableLines.geometry.dispose();
-      }
+      mergedMeshes.forEach((m) => { if (m) { staticGroup.remove(m); m.geometry.dispose(); } });
+      if (cableLines) { scene.remove(cableLines); cableLines.geometry.dispose(); }
       cableMat.dispose();
       Object.values(geos).forEach((g) => g.dispose());
-      borderTemplate.geometry.dispose();
-      (borderTemplate.material as THREE.Material).dispose();
-      lightConeMat.dispose();
-      shaftGeo.dispose();
-      shaftMat.dispose();
-      skyGeo.dispose();
-      skyMat.dispose();
-      envTarget?.dispose();
-      materialSet.dispose();
-      renderTarget.dispose();
-      composer.dispose();
+      playerRig.dispose();
+      vehicleRigs.forEach((r) => r.dispose());
+      beaconGeo.dispose(); beaconMat.dispose(); ringGeo.dispose(); ringMat.dispose();
+      aiCarMat.dispose(); aiTailMat.dispose(); pedBodyMat.dispose(); pedHeadMat.dispose();
+      borderTemplate.geometry.dispose(); (borderTemplate.material as THREE.Material).dispose();
+      lightConeMat.dispose(); shaftGeo.dispose(); shaftMat.dispose(); skyGeo.dispose(); skyMat.dispose();
+      materialSet.dispose(); renderTarget.dispose(); composer.dispose();
       if (manager) manager.free();
       renderer.dispose();
-      if (renderer.domElement.parentNode === container) {
-        container.removeChild(renderer.domElement);
-      }
+      if (renderer.domElement.parentNode === container) container.removeChild(renderer.domElement);
     };
   }, [toggleGrid, toggleBloom]);
 
@@ -1253,8 +1309,9 @@ export default function WorldCanvas() {
         id="open-world-viewport"
         data-loaded-chunks={hud.loadedCount}
         data-center-chunk={`${hud.cx},${hud.cz}`}
+        data-in-vehicle={hud.inVehicle ? "1" : "0"}
         data-scene-draws={hud.drawCalls}
-        aria-label="Interactive 3D Delhi University North Campus open world viewport"
+        aria-label="Playable 3D Delhi University North Campus GTA open world"
       />
 
       {status === "ready" && (
@@ -1262,45 +1319,17 @@ export default function WorldCanvas() {
           <aside className="hud-panel" id="chunk-telemetry-hud">
             <div className="hud-header">
               <h1 className="hud-title">Delhi North Campus</h1>
-              <span className="hud-step">WASM · {hud.drawCalls} DRAWS</span>
+              <span className="hud-step">{hud.drawCalls} DRAWS · {hud.fps} FPS</span>
             </div>
 
             <div className="hud-metrics">
               <div className="metric-item">
                 <span className="metric-label">Chunk</span>
-                <span className="metric-value" id="hud-chunk-coord">
-                  ({hud.cx}, {hud.cz})
-                </span>
+                <span className="metric-value" id="hud-chunk-coord">({hud.cx}, {hud.cz})</span>
               </div>
               <div className="metric-item">
                 <span className="metric-label">District</span>
-                <span className="metric-value-text" id="hud-district">
-                  {hud.district}
-                </span>
-              </div>
-              <div className="metric-item">
-                <span className="metric-label">Position (m)</span>
-                <span className="metric-value" id="hud-position">
-                  {Math.round(hud.x) || 0}, {Math.round(hud.z) || 0}
-                </span>
-              </div>
-              <div className="metric-item">
-                <span className="metric-label">FPS / Tris</span>
-                <span className="metric-value" id="hud-perf">
-                  {hud.fps} · {(hud.triangles / 1000).toFixed(1)}k
-                </span>
-              </div>
-              <div className="metric-item">
-                <span className="metric-label">Trees / Props</span>
-                <span className="metric-value" id="hud-entities">
-                  {hud.trees} / {hud.propsTotal}
-                </span>
-              </div>
-              <div className="metric-item">
-                <span className="metric-label">Buildings</span>
-                <span className="metric-value" id="hud-buildings">
-                  {hud.buildings}
-                </span>
+                <span className="metric-value-text" id="hud-district">{hud.district}</span>
               </div>
             </div>
 
@@ -1308,13 +1337,7 @@ export default function WorldCanvas() {
               <span className="metric-label">Jump to Zone</span>
               <div className="zone-grid">
                 {Object.entries(ZONES).map(([key, z]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    id={`btn-zone-${key}`}
-                    className="zone-btn"
-                    onClick={() => jumpToZone(key)}
-                  >
+                  <button key={key} type="button" id={`btn-zone-${key}`} className="zone-btn" onClick={() => jumpToZone(key)}>
                     {z.label}
                   </button>
                 ))}
@@ -1324,18 +1347,11 @@ export default function WorldCanvas() {
             <div className="grid-section">
               <div className="grid-header">
                 <span>Active 3×3 Grid ({hud.loadedCount}/9)</span>
-                <span className="grid-delta" id="hud-delta">
-                  {hud.lastDelta}
-                </span>
+                <span className="grid-delta" id="hud-delta">{hud.lastDelta}</span>
               </div>
               <div className="chunk-grid" id="hud-chunk-grid">
                 {hud.cells.map((cell) => (
-                  <div
-                    key={`${cell.cx},${cell.cz}`}
-                    className={`chunk-cell${cell.isCenter ? " is-center" : ""}${
-                      cell.isNew && !cell.isCenter ? " is-new" : ""
-                    }`}
-                  >
+                  <div key={`${cell.cx},${cell.cz}`} className={`chunk-cell${cell.isCenter ? " is-center" : ""}${cell.isNew && !cell.isCenter ? " is-new" : ""}`}>
                     {cell.cx},{cell.cz}
                   </div>
                 ))}
@@ -1343,60 +1359,64 @@ export default function WorldCanvas() {
             </div>
           </aside>
 
+          {/* Top-right Controls */}
           <div className="hud-actions">
             <div className="time-toggle" id="time-mode-bar">
               {(["golden", "noon", "night", "cycle"] as TimeMode[]).map((mode) => (
-                <button
-                  key={mode}
-                  type="button"
-                  id={`btn-time-${mode}`}
-                  className={`time-btn${timeMode === mode ? " is-active" : ""}`}
-                  onClick={() => selectTimeMode(mode)}
-                >
-                  {mode === "golden"
-                    ? "Golden"
-                    : mode === "noon"
-                      ? "Noon"
-                      : mode === "night"
-                        ? "Night"
-                        : "Cycle"}
+                <button key={mode} type="button" id={`btn-time-${mode}`} className={`time-btn${timeMode === mode ? " is-active" : ""}`} onClick={() => selectTimeMode(mode)}>
+                  {mode === "golden" ? "Golden" : mode === "noon" ? "Noon" : mode === "night" ? "Night" : "Cycle"}
                 </button>
               ))}
             </div>
-            <button
-              type="button"
-              id="btn-toggle-bloom"
-              className={`hud-btn${bloomEnabled ? " is-active" : ""}`}
-              onClick={toggleBloom}
-            >
+            <button type="button" id="btn-toggle-bloom" className={`hud-btn${bloomEnabled ? " is-active" : ""}`} onClick={toggleBloom}>
               {bloomEnabled ? "Bloom: On" : "Bloom: Off"}
             </button>
-            <button
-              type="button"
-              id="btn-toggle-grid"
-              className={`hud-btn${showGrid ? " is-active" : ""}`}
-              onClick={toggleGrid}
-            >
+            <button type="button" id="btn-toggle-grid" className={`hud-btn${showGrid ? " is-active" : ""}`} onClick={toggleGrid}>
               {showGrid ? "Hide Grid" : "Grid"}
-            </button>
-            <button
-              type="button"
-              id="btn-reset-camera"
-              className="hud-btn"
-              onClick={() => jumpToZone("campus")}
-            >
-              Reset
             </button>
           </div>
 
+          {/* GTA Cash, Mission & Speedometer */}
+          <div className="gta-status">
+            <div className="cash-badge" id="hud-cash">₹{hud.cash.toLocaleString("en-IN")}</div>
+            <div className="mission-card" id="hud-mission">
+              <span className="mission-label">Delivery #{hud.missionsDone + 1}</span>
+              <span className="mission-target">{hud.missionName}</span>
+              <span className="mission-meta">{hud.missionDist}m · {hud.missionTime.toFixed(1)}s / {hud.missionPar.toFixed(0)}s</span>
+            </div>
+            {hud.inVehicle && <div className="speedo-badge" id="hud-speed">{hud.speedKmh} km/h</div>}
+          </div>
+
+          {hud.lastPayout > 0 && (
+            <div className="payout-toast" id="hud-payout">
+              Checkpoint Clear! +₹{hud.lastPayout}
+            </div>
+          )}
+
+          {(hud.canEnter || hud.inVehicle) && (
+            <button type="button" id="btn-enter-vehicle" className="enter-prompt" onClick={handleToggleVehicle}>
+              {hud.inVehicle ? "Press F / E to Exit Vehicle" : "Press F / E to Drive Vehicle"}
+            </button>
+          )}
+
+          {/* Circular GTA-Style Mini-Map */}
+          <MiniMap dataRef={miniMapRef} />
+
+          {/* Mobile Virtual Thumbstick & Action Buttons */}
+          <TouchControls
+            inputRef={touchInputRef}
+            inVehicle={hud.inVehicle}
+            canEnter={hud.canEnter}
+            onToggleVehicle={handleToggleVehicle}
+          />
+
           <div className="hud-controls" id="controls-bar">
-            <span className="control-hint"><span className="keycap">WASD</span> Move</span>
-            <span className="control-hint"><span className="keycap">Drag</span> Look</span>
-            <span className="control-hint"><span className="keycap">Q</span><span className="keycap">E</span> Height</span>
+            <span className="control-hint"><span className="keycap">WASD</span> Move / Drive</span>
+            <span className="control-hint"><span className="keycap">F</span> Enter / Exit</span>
+            <span className="control-hint"><span className="keycap">Space</span> Jump / Drift</span>
             <span className="control-hint"><span className="keycap">Shift</span> Sprint</span>
+            <span className="control-hint"><span className="keycap">Drag</span> Camera</span>
             <span className="control-hint"><span className="keycap">T</span> Time</span>
-            <span className="control-hint"><span className="keycap">B</span> Bloom</span>
-            <span className="control-hint"><span className="keycap">G</span> Grid</span>
           </div>
         </>
       )}
@@ -1405,9 +1425,9 @@ export default function WorldCanvas() {
         <div className="status-overlay" id="wasm-loading">
           <div className="status-card">
             <div className="status-spinner" />
-            <h1 className="status-title">Loading Delhi North Campus…</h1>
+            <h1 className="status-title">Booting Rapier3D &amp; Delhi World…</h1>
             <p className="status-subtitle">
-              Streaming 3×3 chunks, Hindi/English neon signs, Metro viaduct &amp; street-level props.
+              Compiling chunk colliders, Indian vehicles, AI traffic &amp; campus pedestrians.
             </p>
           </div>
         </div>
@@ -1416,8 +1436,18 @@ export default function WorldCanvas() {
       {status === "error" && (
         <div className="status-overlay" id="wasm-error">
           <div className="status-card">
-            <h1 className="status-title">Failed to Start World Engine</h1>
-            <p className="status-subtitle">{errorMsg}</p>
+            <h1 className="status-title">Failed to Start Game Engine</h1>
+            <p className="status-subtitle" style={{ fontFamily: "var(--font-mono), monospace", fontSize: "12px", wordBreak: "break-word" }}>
+              {errorMsg}
+            </p>
+            <button
+              type="button"
+              id="btn-retry-boot"
+              className="hud-btn is-active"
+              onClick={() => window.location.reload()}
+            >
+              Reload
+            </button>
           </div>
         </div>
       )}

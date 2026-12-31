@@ -121,7 +121,7 @@ body {
   top: 16px;
   left: 16px;
   z-index: 10;
-  width: 298px;
+  width: 318px;
   padding: 14px 16px;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -309,10 +309,10 @@ body {
   transform: translateX(-50%);
   z-index: 10;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   justify-content: center;
   align-items: center;
-  gap: 10px 16px;
+  gap: 10px 14px;
   padding: 8px 16px;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -421,7 +421,258 @@ body {
   color: var(--accent-text);
 }
 
+/* GTA Circular Mini-Map */
+.minimap-shell {
+  position: absolute;
+  bottom: 20px;
+  left: 20px;
+  z-index: 15;
+  width: 148px;
+  height: 148px;
+  padding: 4px;
+  border-radius: 50%;
+  background: var(--surface-strong);
+  border: 2px solid rgba(229, 155, 73, 0.72);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.minimap-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+}
+
+/* GTA Cash & Mission HUD */
+.gta-status {
+  position: absolute;
+  top: 58px;
+  right: 16px;
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  pointer-events: none;
+}
+
+.cash-badge {
+  font-family: var(--font-mono), monospace;
+  font-size: 20px;
+  font-weight: 700;
+  color: #6ee7a8;
+  background: var(--surface);
+  border: 1px solid rgba(110, 231, 168, 0.35);
+  border-radius: var(--radius-sm);
+  padding: 4px 12px;
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  letter-spacing: -0.02em;
+}
+
+.mission-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  padding: 7px 12px;
+  background: var(--surface);
+  border: 1px solid rgba(255, 203, 71, 0.36);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  text-align: right;
+}
+
+.mission-label {
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: #ffcb47;
+}
+
+.mission-target {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.mission-meta {
+  font-family: var(--font-mono), monospace;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.speedo-badge {
+  font-family: var(--font-mono), monospace;
+  font-size: 12px;
+  font-weight: 700;
+  color: #ffd580;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 3px 10px;
+}
+
+.enter-prompt {
+  position: absolute;
+  bottom: 84px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 16;
+  padding: 7px 16px;
+  background: var(--surface-strong);
+  border: 1px solid rgba(229, 155, 73, 0.65);
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(12px);
+  white-space: nowrap;
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.payout-toast {
+  position: absolute;
+  top: 160px;
+  right: 16px;
+  z-index: 16;
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  background: rgba(20, 68, 44, 0.9);
+  border: 1px solid rgba(110, 231, 168, 0.6);
+  font-family: var(--font-mono), monospace;
+  font-size: 13px;
+  font-weight: 700;
+  color: #8fffba;
+  box-shadow: var(--shadow);
+}
+
+/* Semi-transparent Mobile Touch Controls */
+.touch-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 14;
+  display: none;
+}
+
+@media (pointer: coarse), (max-width: 900px) {
+  .touch-layer {
+    display: block;
+  }
+  .hud-controls {
+    display: none;
+  }
+}
+
+.touch-stick {
+  position: absolute;
+  bottom: 184px;
+  left: 24px;
+  width: 112px;
+  height: 112px;
+  border-radius: 50%;
+  background: rgba(16, 21, 30, 0.36);
+  border: 1.5px solid rgba(255, 238, 214, 0.28);
+  backdrop-filter: blur(8px);
+  pointer-events: auto;
+  touch-action: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.touch-knob {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: rgba(229, 155, 73, 0.72);
+  border: 2px solid rgba(255, 244, 224, 0.75);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+.touch-buttons {
+  position: absolute;
+  bottom: 24px;
+  right: 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 10px;
+  pointer-events: auto;
+}
+
+.touch-pedals {
+  display: flex;
+  gap: 10px;
+}
+
+.touch-btn {
+  appearance: none;
+  min-width: 62px;
+  height: 48px;
+  padding: 0 14px;
+  border-radius: 12px;
+  background: rgba(16, 21, 30, 0.48);
+  border: 1.5px solid rgba(255, 238, 214, 0.3);
+  color: #f7f3ec;
+  font-family: var(--font-sans), sans-serif;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  backdrop-filter: blur(8px);
+  touch-action: none;
+}
+
+.touch-btn:active {
+  background: rgba(229, 155, 73, 0.65);
+}
+
+.touch-btn-gas {
+  background: rgba(34, 118, 72, 0.56);
+  border-color: rgba(110, 231, 168, 0.45);
+}
+
+.touch-btn-brake {
+  background: rgba(160, 42, 34, 0.56);
+  border-color: rgba(255, 130, 120, 0.45);
+}
+
+.touch-btn-enter {
+  background: rgba(229, 155, 73, 0.68);
+  color: #16110c;
+  border-color: rgba(255, 230, 180, 0.7);
+}
+
 @media (max-width: 720px) {
+  .minimap-shell {
+    width: 106px;
+    height: 106px;
+    bottom: 14px;
+    left: 14px;
+  }
+  .touch-stick {
+    bottom: 132px;
+    left: 16px;
+    width: 96px;
+    height: 96px;
+  }
+  .gta-status {
+    top: 164px;
+    right: 12px;
+  }
+  .cash-badge {
+    font-size: 16px;
+    padding: 3px 9px;
+  }
   .hud-panel {
     width: 224px;
     padding: 11px 12px;

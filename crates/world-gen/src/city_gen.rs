@@ -82,9 +82,27 @@ pub struct ChunkData {
     pub district: DistrictType,
     pub meshes: ChunkMeshSet,
     pub props: ChunkProps,
+    /// Flat static AABB collider list `[cx, cy, cz, hx, hy, hz, ...]` in chunk-local meters.
+    pub colliders: Vec<f32>,
     pub building_count: u32,
     pub tree_count: u32,
     pub streetlight_count: u32,
+}
+
+#[inline]
+fn push_collider_bounds(out: &mut Vec<f32>, x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32) {
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let cz = (z0 + z1) * 0.5;
+    let hx = ((x1 - x0) * 0.5).max(0.1);
+    let hy = ((y1 - y0) * 0.5).max(0.1);
+    let hz = ((z1 - z0) * 0.5).max(0.1);
+    out.extend_from_slice(&[cx, cy, cz, hx, hy, hz]);
+}
+
+#[inline]
+fn push_collider_centered(out: &mut Vec<f32>, cx: f32, base_y: f32, cz: f32, w: f32, h: f32, d: f32) {
+    out.extend_from_slice(&[cx, base_y + h * 0.5, cz, w * 0.5, h * 0.5, d * 0.5]);
 }
 
 /// Returns true for every chunk row carrying the continuous East-West Delhi Metro viaduct.
@@ -128,6 +146,7 @@ pub fn generate_chunk(world_seed: u64, cx: i32, cz: i32) -> ChunkData {
     let district = pick_district(world_seed, cx, cz);
     let mut meshes = ChunkMeshSet::new();
     let mut props = ChunkProps::default();
+    let mut colliders: Vec<f32> = Vec::with_capacity(96 * 6);
     let mut rng = Rng::from_chunk(world_seed, cx, cz, 0xDE14_0001);
 
     let mut building_count = 0u32;
@@ -139,7 +158,7 @@ pub fn generate_chunk(world_seed: u64, cx: i32, cz: i32) -> ChunkData {
     // Build continuous elevated Delhi Metro viaduct along z = 100 across every metro corridor chunk
     if district == DistrictType::VishwavidyalayaMetro {
         let has_station = cx.rem_euclid(2) == 0; // (0, -1) gets the signature Vishwavidyalaya Metro Station!
-        build_metro_corridor(&mut meshes, &mut props, has_station, cx == 0 && cz == -1);
+        build_metro_corridor(&mut meshes, &mut props, &mut colliders, has_station, cx == 0 && cz == -1);
     }
 
     let blocks: [(f32, f32, f32, f32, bool, bool); 4] = [
@@ -166,19 +185,19 @@ pub fn generate_chunk(world_seed: u64, cx: i32, cz: i32) -> ChunkData {
 
         let b = match district {
             DistrictType::NorthCampusHeritage => {
-                build_north_campus_block(&mut meshes, &mut props, &mut brng, px0, pz0, px1, pz1, cx == 0 && cz == 0, bi)
+                build_north_campus_block(&mut meshes, &mut props, &mut colliders, &mut brng, px0, pz0, px1, pz1, cx == 0 && cz == 0, bi)
             }
             DistrictType::KamlaNagarMarket => {
-                build_kamla_nagar_block(&mut meshes, &mut props, &mut brng, px0, pz0, px1, pz1, bi)
+                build_kamla_nagar_block(&mut meshes, &mut props, &mut colliders, &mut brng, px0, pz0, px1, pz1, bi)
             }
             DistrictType::VishwavidyalayaMetro => {
-                build_metro_side_block(&mut meshes, &mut props, &mut brng, px0, pz0, px1, pz1, bi)
+                build_metro_side_block(&mut meshes, &mut props, &mut colliders, &mut brng, px0, pz0, px1, pz1, bi)
             }
             DistrictType::RidgeAndSabziMandi => {
                 if bi == 0 || bi == 2 {
-                    build_kamla_nehru_ridge_block(&mut meshes, &mut props, &mut brng, px0, pz0, px1, pz1, bi == 0)
+                    build_kamla_nehru_ridge_block(&mut meshes, &mut props, &mut colliders, &mut brng, px0, pz0, px1, pz1, bi == 0)
                 } else {
-                    build_sabzi_mandi_block(&mut meshes, &mut props, &mut brng, px0, pz0, px1, pz1)
+                    build_sabzi_mandi_block(&mut meshes, &mut props, &mut colliders, &mut brng, px0, pz0, px1, pz1)
                 }
             }
         };
@@ -197,6 +216,7 @@ pub fn generate_chunk(world_seed: u64, cx: i32, cz: i32) -> ChunkData {
         district,
         meshes,
         props,
+        colliders,
         building_count,
         tree_count,
         streetlight_count,
@@ -456,6 +476,7 @@ fn build_footpath_ring(
 fn build_north_campus_block(
     meshes: &mut ChunkMeshSet,
     props: &mut ChunkProps,
+    colliders: &mut Vec<f32>,
     rng: &mut Rng,
     px0: f32,
     pz0: f32,
@@ -478,15 +499,22 @@ fn build_north_campus_block(
     let gate_gap = 6.5;
 
     meshes.add_boundary_wall(px0 + 0.5, pz0 + 0.5, mx - gate_gap, pz0 + 0.5, PLOT_Y, MaterialId::FacadeBrick, red_brick);
+    push_collider_bounds(colliders, px0 + 0.5, PLOT_Y, pz0 + 0.25, mx - gate_gap, PLOT_Y + 2.5, pz0 + 0.75);
     meshes.add_boundary_wall(mx + gate_gap, pz0 + 0.5, px1 - 0.5, pz0 + 0.5, PLOT_Y, MaterialId::FacadeBrick, red_brick);
+    push_collider_bounds(colliders, mx + gate_gap, PLOT_Y, pz0 + 0.25, px1 - 0.5, PLOT_Y + 2.5, pz0 + 0.75);
     meshes.add_boundary_wall(px0 + 0.5, pz1 - 0.5, mx - gate_gap, pz1 - 0.5, PLOT_Y, MaterialId::FacadeBrick, red_brick);
+    push_collider_bounds(colliders, px0 + 0.5, PLOT_Y, pz1 - 0.75, mx - gate_gap, PLOT_Y + 2.5, pz1 - 0.25);
     meshes.add_boundary_wall(mx + gate_gap, pz1 - 0.5, px1 - 0.5, pz1 - 0.5, PLOT_Y, MaterialId::FacadeBrick, red_brick);
+    push_collider_bounds(colliders, mx + gate_gap, PLOT_Y, pz1 - 0.75, px1 - 0.5, PLOT_Y + 2.5, pz1 - 0.25);
     meshes.add_boundary_wall(px0 + 0.5, pz0 + 0.5, px0 + 0.5, pz1 - 0.5, PLOT_Y, MaterialId::FacadeBrick, red_brick);
+    push_collider_bounds(colliders, px0 + 0.25, PLOT_Y, pz0 + 0.5, px0 + 0.75, PLOT_Y + 2.5, pz1 - 0.5);
     meshes.add_boundary_wall(px1 - 0.5, pz0 + 0.5, px1 - 0.5, pz1 - 0.5, PLOT_Y, MaterialId::FacadeBrick, red_brick);
+    push_collider_bounds(colliders, px1 - 0.75, PLOT_Y, pz0 + 0.5, px1 - 0.25, PLOT_Y + 2.5, pz1 - 0.5);
 
     // Iconic colonial college entrance gate pillars & arch lintel on South (+Z) side
     for &gx in &[mx - gate_gap, mx + gate_gap] {
         meshes.add_box_centered(MaterialId::FacadeBrick, MaterialId::Sidewalk, gx, PLOT_Y, pz1 - 0.5, 1.5, 5.2, 1.5, 3.5, 3.5, red_brick, white_trim);
+        push_collider_centered(colliders, gx, PLOT_Y, pz1 - 0.5, 1.5, 5.2, 1.5);
         meshes.add_box_centered(MaterialId::FacadeStucco, MaterialId::Sidewalk, gx, PLOT_Y + 5.2, pz1 - 0.5, 1.9, 0.55, 1.9, 3.0, 3.0, white_trim, white_trim);
     }
     meshes.add_box_centered(MaterialId::FacadeStucco, MaterialId::Sidewalk, mx, PLOT_Y + 5.05, pz1 - 0.5, gate_gap * 2.0 + 1.8, 0.9, 1.1, 6.0, 4.0, white_trim, white_trim);
@@ -499,16 +527,14 @@ fn build_north_campus_block(
 
     // Block 1 on origin: dedicated Heritage Cricket Ground!
     if bi == 1 && is_origin {
-        // Lush outfield ring + sandy central cricket pitch
         meshes.add_prism(MaterialId::Grass, MaterialId::Grass, mx, PLOT_Y + 0.01, mz, 33.0, 33.0, 0.03, 18, 10.0, hex_rgb(0xDCECCF), hex_rgb(0xDCECCF));
         meshes.add_rect_xz(MaterialId::Sidewalk, mx - 1.8, mz - 11.0, mx + 1.8, mz + 11.0, PLOT_Y + 0.048, 4.0, hex_rgb(0xDFC9A1));
-        // Small colonial cricket pavilion on north edge
         meshes.add_box_centered(MaterialId::FacadeBrick, MaterialId::Sidewalk, mx, PLOT_Y, pz0 + 8.5, 22.0, 5.2, 8.5, 6.0, 5.0, red_brick, white_trim);
+        push_collider_centered(colliders, mx, PLOT_Y, pz0 + 8.5, 22.0, 5.2, 8.5);
         meshes.add_gable_roof(MaterialId::Roof, MaterialId::FacadeStucco, mx - 11.5, pz0 + 3.8, mx + 11.5, pz0 + 13.2, PLOT_Y + 5.2, 2.8, true, terra_roof, white_trim);
         for &col_x in &[-8.0, -4.0, 0.0, 4.0, 8.0] {
             meshes.add_box_centered(MaterialId::FacadeStucco, MaterialId::Sidewalk, mx + col_x, PLOT_Y, pz0 + 13.4, 0.55, 4.2, 0.55, 2.5, 2.5, white_trim, white_trim);
         }
-        // Shade neem trees outside boundary oval
         for &tx in &[px0 + 6.0, px1 - 6.0, px0 + 11.0, px1 - 11.0] {
             push_tree(props, tx, PLOT_Y, pz0 + 9.0, rng.range_f32(1.15, 1.55), rng);
             push_tree(props, tx, PLOT_Y, pz1 - 9.0, rng.range_f32(1.1, 1.5), rng);
@@ -527,20 +553,17 @@ fn build_north_campus_block(
     let wz0 = pz0 + 5.5;
     let wz1 = wz0 + wing_d;
 
-    // White limestone plinth base
     meshes.add_box_bounds(MaterialId::Sidewalk, MaterialId::Sidewalk, wx0 - 0.6, PLOT_Y, wz0 - 0.6, wx1 + 0.6, PLOT_Y + 1.0, wz1 + 0.6, 5.0, 5.0, white_trim, white_trim);
-    // Red-brick colonial main facade
     meshes.add_box_bounds(MaterialId::FacadeBrick, MaterialId::Sidewalk, wx0, PLOT_Y + 1.0, wz0, wx1, PLOT_Y + 1.0 + wing_h, wz1, 7.0, 6.0, red_brick, white_trim);
-    // White pillared veranda colonnade along front (+Z) face!
+    push_collider_bounds(colliders, wx0 - 0.5, PLOT_Y, wz0 - 0.5, wx1 + 0.5, PLOT_Y + 1.0 + wing_h, wz1 + 1.6);
+
     let pillars = 9;
     for i in 0..pillars {
         let px = wx0 + 1.8 + i as f32 * ((wing_w - 3.6) / (pillars - 1) as f32);
         meshes.add_box_centered(MaterialId::FacadeStucco, MaterialId::Sidewalk, px, PLOT_Y + 1.0, wz1 + 1.55, 0.72, wing_h * 0.88, 0.72, 3.0, 3.0, white_trim, white_trim);
     }
-    // White classical cornice & veranda entablature beam
     meshes.add_box_bounds(MaterialId::FacadeStucco, MaterialId::Sidewalk, wx0 - 0.5, PLOT_Y + 1.0 + wing_h * 0.88, wz1 - 0.2, wx1 + 0.5, PLOT_Y + 1.0 + wing_h + 0.5, wz1 + 2.2, 5.0, 5.0, white_trim, white_trim);
     meshes.add_window_facade_bands(wx0, wz0, wx1, wz1, PLOT_Y + 1.2, PLOT_Y + 1.0 + wing_h, 4.1, rng.next_f32(), rng.next_f32());
-    // Steep colonial pitched roof
     meshes.add_gable_roof(MaterialId::Roof, MaterialId::FacadeStucco, wx0 - 0.6, wz0 - 0.6, wx1 + 0.6, wz1 + 0.6, PLOT_Y + 1.5 + wing_h, 4.8, true, if bi % 2 == 0 { terra_roof } else { slate_roof }, white_trim);
     buildings += 1;
 
@@ -548,25 +571,23 @@ fn build_north_campus_block(
     if is_origin && bi == 0 {
         let tower_h = 26.5;
         meshes.add_box_centered(MaterialId::FacadeBrick, MaterialId::Sidewalk, mx, PLOT_Y + 1.0, wz1 + 1.2, 7.6, tower_h, 7.6, 6.0, 5.0, deep_brick, white_trim);
-        // White corner quoins / bands
+        push_collider_centered(colliders, mx, PLOT_Y, wz1 + 1.2, 7.6, tower_h + 1.0, 7.6);
         for &by in &[8.5, 16.5, 22.0] {
             meshes.add_box_centered(MaterialId::FacadeStucco, MaterialId::Sidewalk, mx, PLOT_Y + by, wz1 + 1.2, 8.1, 0.75, 8.1, 5.0, 5.0, white_trim, white_trim);
         }
-        // Illuminated heritage clock faces
         meshes.add_box_centered(MaterialId::GlassWindow, MaterialId::Sidewalk, mx, PLOT_Y + tower_h - 3.6, wz1 + 1.2, 7.9, 3.0, 3.0, 3.0, 3.0, hex_rgb(0xFFF1C6), white_trim);
         meshes.add_box_centered(MaterialId::GlassWindow, MaterialId::Sidewalk, mx, PLOT_Y + tower_h - 3.6, wz1 + 1.2, 3.0, 3.0, 7.9, 3.0, 3.0, hex_rgb(0xFFF1C6), white_trim);
-        // Pyramidal slate spire
         meshes.add_pyramid_roof(MaterialId::Roof, mx - 4.4, wz1 + 1.2 - 4.4, mx + 4.4, wz1 + 1.2 + 4.4, PLOT_Y + 1.0 + tower_h, 9.8, hex_rgb(0x3D4C5A));
     }
 
     // Flanking side wing hall
     let side_x = if bi % 2 == 0 { px0 + 13.0 } else { px1 - 13.0 };
     meshes.add_box_centered(MaterialId::FacadeBrick, MaterialId::Sidewalk, side_x, PLOT_Y, mz + 10.0, 13.5, 9.4, 24.0, 6.8, 5.0, red_brick, white_trim);
+    push_collider_centered(colliders, side_x, PLOT_Y, mz + 10.0, 13.5, 9.4, 24.0);
     meshes.add_window_facade_bands(side_x - 6.75, mz - 2.0, side_x + 6.75, mz + 22.0, PLOT_Y + 0.5, PLOT_Y + 9.4, 3.8, rng.next_f32(), rng.next_f32());
     meshes.add_gable_roof(MaterialId::Roof, MaterialId::FacadeStucco, side_x - 7.2, mz - 2.5, side_x + 7.2, mz + 22.5, PLOT_Y + 9.4, 3.5, false, terra_roof, white_trim);
     buildings += 1;
 
-    // Lush heritage courtyard shade trees
     let tree_x_opp = if bi % 2 == 0 { px1 - 14.0 } else { px0 + 14.0 };
     for i in 0..6 {
         push_tree(
@@ -590,6 +611,7 @@ fn build_north_campus_block(
 fn build_kamla_nagar_block(
     meshes: &mut ChunkMeshSet,
     props: &mut ChunkProps,
+    colliders: &mut Vec<f32>,
     rng: &mut Rng,
     px0: f32,
     pz0: f32,
@@ -612,13 +634,12 @@ fn build_kamla_nagar_block(
 
     for ix in 0..cols {
         for iz in 0..rows {
-            // Tight Old-Delhi gali alleyways between dense apartment blocks!
             let x0 = px0 + 2.0 + ix as f32 * cw + 1.1;
             let x1 = px0 + 2.0 + (ix + 1) as f32 * cw - 1.1;
             let z0 = pz0 + 2.0 + iz as f32 * cd + 1.1;
             let z1 = pz0 + 2.0 + (iz + 1) as f32 * cd - 1.1;
 
-            let stories = rng.range_usize(3, 5); // 3-4 story flat-roofed Kamla Nagar blocks
+            let stories = rng.range_usize(3, 5);
             let floor_h = 3.45;
             let h = stories as f32 * floor_h;
             let wall_c = hex_rgb(*rng.pick(&plaster_palette));
@@ -626,6 +647,7 @@ fn build_kamla_nagar_block(
             let awning_c = hex_rgb(*rng.pick(&awning_palette));
 
             meshes.add_box_bounds(wall_mat, MaterialId::Roof, x0, PLOT_Y, z0, x1, PLOT_Y + h, z1, 6.2, 5.5, wall_c, hex_rgb(0x9E9B95));
+            push_collider_bounds(colliders, x0, PLOT_Y, z0, x1, PLOT_Y + h, z1);
             meshes.add_window_facade_bands(x0, z0, x1, z1, PLOT_Y + floor_h, PLOT_Y + h, floor_h, rng.next_f32(), rng.next_f32());
 
             // Flat rooftop parapet wall + stair bulkhead
@@ -693,6 +715,7 @@ fn build_kamla_nagar_block(
 fn build_metro_corridor(
     meshes: &mut ChunkMeshSet,
     props: &mut ChunkProps,
+    colliders: &mut Vec<f32>,
     has_station: bool,
     is_vishwavidyalaya: bool,
 ) {
@@ -706,77 +729,31 @@ fn build_metro_corridor(
     let metro_blue = hex_rgb(0x28568C);
     let metro_yellow = hex_rgb(0xE8B23A);
 
-    // Concrete elevated viaduct deck running seamlessly across the ENTIRE 200m chunk (East <-> West)!
-    meshes.add_box_bounds(
-        MaterialId::Sidewalk,
-        MaterialId::Sidewalk,
-        0.0,
-        viaduct_y,
-        z_center - half_w,
-        CHUNK_SIZE,
-        viaduct_y + deck_thick,
-        z_center + half_w,
-        8.0,
-        8.0,
-        concrete,
-        dark_c,
-    );
-    // Twin acoustic concrete side parapets with yellow-line Delhi Metro stripe
+    meshes.add_box_bounds(MaterialId::Sidewalk, MaterialId::Sidewalk, 0.0, viaduct_y, z_center - half_w, CHUNK_SIZE, viaduct_y + deck_thick, z_center + half_w, 8.0, 8.0, concrete, dark_c);
     for &side in &[-1.0f32, 1.0f32] {
         let pz = z_center + side * (half_w - 0.35);
-        meshes.add_box_bounds(
-            MaterialId::Sidewalk,
-            MaterialId::Sidewalk,
-            0.0,
-            viaduct_y + deck_thick,
-            pz - 0.35,
-            CHUNK_SIZE,
-            viaduct_y + deck_thick + 1.45,
-            pz + 0.35,
-            6.0,
-            4.0,
-            concrete,
-            hex_rgb(0xD8D4CC),
-        );
-        // Yellow Line accent stripe along viaduct flank
+        meshes.add_box_bounds(MaterialId::Sidewalk, MaterialId::Sidewalk, 0.0, viaduct_y + deck_thick, pz - 0.35, CHUNK_SIZE, viaduct_y + deck_thick + 1.45, pz + 0.35, 6.0, 4.0, concrete, hex_rgb(0xD8D4CC));
         let stripe_z = z_center + side * (half_w + 0.04);
-        meshes.add_box_bounds(
-            MaterialId::RoadMarkings,
-            MaterialId::RoadMarkings,
-            0.0,
-            viaduct_y + deck_thick * 0.45,
-            stripe_z - 0.05,
-            CHUNK_SIZE,
-            viaduct_y + deck_thick * 0.78,
-            stripe_z + 0.05,
-            6.0,
-            4.0,
-            metro_yellow,
-            metro_yellow,
-        );
+        meshes.add_box_bounds(MaterialId::RoadMarkings, MaterialId::RoadMarkings, 0.0, viaduct_y + deck_thick * 0.45, stripe_z - 0.05, CHUNK_SIZE, viaduct_y + deck_thick * 0.78, stripe_z + 0.05, 6.0, 4.0, metro_yellow, metro_yellow);
     }
 
-    // Twin parallel steel Metro tracks + overhead catenary portals
     for &tz in &[z_center - 2.2, z_center + 2.2] {
         meshes.add_box_bounds(MaterialId::Roof, MaterialId::Roof, 0.0, viaduct_y + deck_thick, tz - 0.75, CHUNK_SIZE, viaduct_y + deck_thick + 0.22, tz + 0.75, 4.0, 4.0, rail_c, rail_c);
     }
 
-    // Signature Y-shaped concrete pillars spaced every 28m (avoiding center roundabout at x=100)
     for &px in &[14.0, 42.0, 70.0, 130.0, 158.0, 186.0] {
         meshes.add_metro_y_pillar(px, z_center, ROAD_Y, viaduct_y);
-        // Steel overhead catenary mast
+        push_collider_centered(colliders, px, ROAD_Y, z_center, 3.4, viaduct_y, 2.2);
         meshes.add_box_centered(MaterialId::Roof, MaterialId::Roof, px, viaduct_y + deck_thick, z_center, 0.32, 4.8, 0.32, 3.0, 3.0, rail_c, rail_c);
         meshes.add_box_centered(MaterialId::Roof, MaterialId::Roof, px, viaduct_y + deck_thick + 4.4, z_center, 0.24, 0.22, 6.2, 3.0, 3.0, rail_c, rail_c);
     }
 
-    // Flyover ramp connecting ground arterial up toward elevated bypass lane on non-station side
     if !has_station {
         meshes.add_flyover_ramp_x(18.0, 62.0, 108.0, 115.5, 0.0, 5.2);
         meshes.add_box_bounds(MaterialId::Asphalt, MaterialId::Asphalt, 62.0, 4.8, 108.0, 138.0, 5.2, 115.5, 10.0, 10.0, hex_rgb(0xECEEF0), hex_rgb(0xECEEF0));
         meshes.add_flyover_ramp_x(138.0, 182.0, 108.0, 115.5, 5.2, 0.0);
     }
 
-    // Full Elevated VISHWAVIDYALAYA METRO STATION spanning x = 58..142!
     if has_station {
         let sx0 = 58.0;
         let sx1 = 142.0;
@@ -784,21 +761,16 @@ fn build_metro_corridor(
         let st_z0 = z_center - 10.5;
         let st_z1 = z_center + 10.5;
 
-        // Concourse level deck below tracks
         meshes.add_box_bounds(MaterialId::FacadeStucco, MaterialId::Sidewalk, sx0, 5.4, st_z0, sx1, 9.5, st_z1, 8.0, 6.0, hex_rgb(0xE8ECEF), concrete);
-        // Glass concourse curtain wall bands
         meshes.add_window_facade_bands(sx0, st_z0, sx1, st_z1, 5.5, 9.3, 3.6, 0.1, 0.2);
 
-        // Sweeping steel-and-blue arched canopy roof over platforms
         meshes.add_box_bounds(MaterialId::Roof, MaterialId::Roof, sx0 - 1.5, viaduct_y + 6.4, st_z0 - 1.2, sx1 + 1.5, viaduct_y + 7.2, st_z1 + 1.2, 8.0, 8.0, metro_blue, hex_rgb(0xC8D1DA));
-        // Roof support columns along platform edges
         for i in 0..7 {
             let cx = sx0 + 4.0 + i as f32 * 12.6;
             meshes.add_box_centered(MaterialId::FacadeStucco, MaterialId::Sidewalk, cx, viaduct_y + deck_thick, st_z0 + 1.0, 0.6, 4.9, 0.6, 3.0, 3.0, hex_rgb(0xDCE2E8), metro_blue);
             meshes.add_box_centered(MaterialId::FacadeStucco, MaterialId::Sidewalk, cx, viaduct_y + deck_thick, st_z1 - 1.0, 0.6, 4.9, 0.6, 3.0, 3.0, hex_rgb(0xDCE2E8), metro_blue);
         }
 
-        // Glowing Vishwavidyalaya Metro Station Signboards (atlas slot 4 = METRO • मेट्रो!)
         meshes.add_neon_sign(smx, 10.6, st_z1 + 0.3, 14.0, 2.3, 0, 4);
         meshes.add_neon_sign(smx, 10.6, st_z0 - 0.3, 14.0, 2.3, 1, 4);
         if is_vishwavidyalaya {
@@ -806,17 +778,17 @@ fn build_metro_corridor(
             meshes.add_neon_sign(sx0 - 0.3, 10.6, z_center, 11.0, 2.1, 3, 4);
         }
 
-        // Instanced glowing station platform light strips!
         for &lx in &[72.0, 86.0, 100.0, 114.0, 128.0] {
             props.metro_lights.extend_from_slice(&[lx, viaduct_y + 6.28, z_center - 8.2, 0.0, 8.5]);
             props.metro_lights.extend_from_slice(&[lx, viaduct_y + 6.28, z_center + 8.2, 0.0, 8.5]);
         }
 
-        // Staircase & escalator wings descending to street footpaths on both sides
         for &side in &[-1.0f32, 1.0f32] {
             let sz = z_center + side * 14.5;
             meshes.add_box_centered(MaterialId::Sidewalk, MaterialId::Roof, sx0 + 8.0, 0.18, sz, 11.5, 5.4, 5.5, 5.0, 5.0, concrete, metro_blue);
+            push_collider_centered(colliders, sx0 + 8.0, 0.18, sz, 11.5, 5.4, 5.5);
             meshes.add_box_centered(MaterialId::Sidewalk, MaterialId::Roof, sx1 - 8.0, 0.18, sz, 11.5, 5.4, 5.5, 5.0, 5.0, concrete, metro_blue);
+            push_collider_centered(colliders, sx1 - 8.0, 0.18, sz, 11.5, 5.4, 5.5);
         }
     }
 }
@@ -825,6 +797,7 @@ fn build_metro_corridor(
 fn build_metro_side_block(
     meshes: &mut ChunkMeshSet,
     props: &mut ChunkProps,
+    colliders: &mut Vec<f32>,
     rng: &mut Rng,
     px0: f32,
     pz0: f32,
@@ -832,7 +805,6 @@ fn build_metro_side_block(
     pz1: f32,
     _bi: usize,
 ) -> u32 {
-    // Sleek commercial plazas & civic towers framing the Vishwavidyalaya Metro avenue
     meshes.add_rect_xz(MaterialId::Sidewalk, px0, pz0, px1, pz1, PLOT_Y, 6.5, hex_rgb(0xDADCE0));
     let mx = (px0 + px1) * 0.5;
     let mz = (pz0 + pz1) * 0.5;
@@ -861,6 +833,7 @@ fn build_metro_side_block(
         let wall_c = hex_rgb(*rng.pick(&[0xDDE3E8, 0xC8D2DC, 0xE6DFD6, 0xBAC4CE]));
 
         meshes.add_box_centered(MaterialId::FacadeStucco, MaterialId::Roof, cx, PLOT_Y, cz, w, h, d, 7.5, 6.0, wall_c, hex_rgb(0x8C95A0));
+        push_collider_centered(colliders, cx, PLOT_Y, cz, w, h, d);
         meshes.add_window_facade_bands(cx - w * 0.5, cz - d * 0.5, cx + w * 0.5, cz + d * 0.5, PLOT_Y + 0.5, PLOT_Y + h, floor_h, rng.next_f32(), rng.next_f32());
         meshes.add_neon_sign(cx, PLOT_Y + 4.2, cz + d * 0.5 + 0.25, w * 0.55, 1.45, 0, rng.range_usize(0, 8) as u8);
         props.tanks.extend_from_slice(&[cx + w * 0.22, PLOT_Y + h, cz - d * 0.2, 1.15]);
@@ -878,6 +851,7 @@ fn build_metro_side_block(
 fn build_kamla_nehru_ridge_block(
     meshes: &mut ChunkMeshSet,
     props: &mut ChunkProps,
+    colliders: &mut Vec<f32>,
     rng: &mut Rng,
     px0: f32,
     pz0: f32,
@@ -889,28 +863,26 @@ fn build_kamla_nehru_ridge_block(
     let mx = (px0 + px1) * 0.5;
     let mz = (pz0 + pz1) * 0.5;
 
-    // Winding dusty ridge walking trail
     meshes.add_rect_xz(MaterialId::Sidewalk, mx - 2.6, pz0, mx + 2.6, pz1, PLOT_Y + 0.025, 6.0, hex_rgb(0xC9B493));
     meshes.add_rect_xz(MaterialId::Sidewalk, px0, mz - 2.2, px1, mz + 2.2, PLOT_Y + 0.025, 6.0, hex_rgb(0xC9B493));
 
-    // Elevated rocky mound plateau in center
     meshes.add_prism(MaterialId::Grass, MaterialId::Grass, mx, PLOT_Y, mz, 28.0, 21.0, 4.2, 8, 10.0, hex_rgb(0xBFA886), hex_rgb(0xC9D9B5));
 
     let mut buildings = 0u32;
     if include_flagstaff {
-        // Iconic 1828 Flagstaff Tower atop Kamla Nehru Ridge!
         meshes.add_prism(MaterialId::FacadeStucco, MaterialId::Sidewalk, mx, PLOT_Y + 4.2, mz, 7.6, 7.1, 12.0, 10, 5.0, hex_rgb(0xE8D8BE), hex_rgb(0xCFC0A8));
+        push_collider_centered(colliders, mx, PLOT_Y, mz, 14.2, 16.5, 14.2);
         meshes.add_prism(MaterialId::FacadeStucco, MaterialId::Roof, mx, PLOT_Y + 16.2, mz, 8.0, 8.0, 1.4, 10, 4.0, hex_rgb(0xF0E4CE), hex_rgb(0x9E917D));
         buildings += 1;
     } else {
-        // Weathered sandstone heritage ruin arches
         meshes.add_box_centered(MaterialId::FacadeBrick, MaterialId::Sidewalk, mx - 4.5, PLOT_Y + 4.2, mz, 2.2, 6.5, 2.2, 4.0, 4.0, hex_rgb(0xB67D62), hex_rgb(0xC8A58D));
+        push_collider_centered(colliders, mx - 4.5, PLOT_Y, mz, 2.2, 10.7, 2.2);
         meshes.add_box_centered(MaterialId::FacadeBrick, MaterialId::Sidewalk, mx + 4.5, PLOT_Y + 4.2, mz, 2.2, 5.8, 2.2, 4.0, 4.0, hex_rgb(0xB67D62), hex_rgb(0xC8A58D));
+        push_collider_centered(colliders, mx + 4.5, PLOT_Y, mz, 2.2, 10.0, 2.2);
         meshes.add_box_centered(MaterialId::FacadeBrick, MaterialId::Sidewalk, mx, PLOT_Y + 9.2, mz, 11.4, 1.5, 2.4, 4.0, 4.0, hex_rgb(0xA67056), hex_rgb(0xC8A58D));
         buildings += 1;
     }
 
-    // Lush rocky boulders + dense forest canopy
     for _ in 0..16 {
         let rx = rng.range_f32(px0 + 5.0, px1 - 5.0);
         let rz = rng.range_f32(pz0 + 5.0, pz1 - 5.0);
@@ -935,19 +907,18 @@ fn build_kamla_nehru_ridge_block(
 fn build_sabzi_mandi_block(
     meshes: &mut ChunkMeshSet,
     props: &mut ChunkProps,
+    colliders: &mut Vec<f32>,
     rng: &mut Rng,
     px0: f32,
     pz0: f32,
     px1: f32,
     pz1: f32,
 ) -> u32 {
-    // Bustling open-air vegetable & spice market plaza
     meshes.add_rect_xz(MaterialId::Sidewalk, px0, pz0, px1, pz1, PLOT_Y, 5.5, hex_rgb(0xCFC4B4));
 
     let mx = (px0 + px1) * 0.5;
     let mz = (pz0 + pz1) * 0.5;
 
-    // 4 neat rows of colorful open-air tarp market stalls & hanging warm bulbs (instanced!)
     for row in 0..4 {
         let sz = pz0 + 10.5 + row as f32 * 18.5;
         let rot = if row % 2 == 0 { 0.0 } else { std::f32::consts::PI };
@@ -958,11 +929,10 @@ fn build_sabzi_mandi_block(
         }
     }
 
-    // Corner market shed + glowing "SABZI MANDI / DHABA" neon sign
     meshes.add_box_centered(MaterialId::FacadeStucco, MaterialId::Roof, mx, PLOT_Y, pz0 + 5.0, 26.0, 4.4, 7.5, 5.0, 5.0, hex_rgb(0xE8D8BE), hex_rgb(0xB35A43));
+    push_collider_centered(colliders, mx, PLOT_Y, pz0 + 5.0, 26.0, 4.4, 7.5);
     meshes.add_neon_sign(mx, PLOT_Y + 4.9, pz0 + 9.0, 8.8, 1.65, 0, 5);
 
-    // Extra glowing chai & momo carts down central aisle
     props.carts.extend_from_slice(&[mx - 12.0, PLOT_Y, mz, std::f32::consts::FRAC_PI_2, rng.next_f32()]);
     props.carts.extend_from_slice(&[mx + 12.0, PLOT_Y, mz, -std::f32::consts::FRAC_PI_2, rng.next_f32()]);
 

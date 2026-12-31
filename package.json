@@ -5,7 +5,7 @@
   "scripts": {
     "build:wasm": "node scripts/build-wasm.mjs --release",
     "build:wasm:dev": "node scripts/build-wasm.mjs --dev",
-    "predev": "npm run build:wasm:dev",
+    "predev": "npm run build:wasm",
     "dev": "next dev",
     "prebuild": "npm run build:wasm",
     "build": "next build --webpack",

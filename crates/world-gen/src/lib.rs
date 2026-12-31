@@ -1,6 +1,7 @@
 pub mod chunk_manager;
 pub mod city_gen;
 pub mod mesh_builder;
+pub mod physics;
 pub mod rng;
 
 use wasm_bindgen::prelude::*;
@@ -12,6 +13,7 @@ use crate::city_gen::{
     STREETLIGHT_STRIDE, TANK_STRIDE, TREE_STRIDE,
 };
 use crate::mesh_builder::MaterialId;
+use crate::physics::GameSimulation;
 
 #[wasm_bindgen]
 pub struct StreamUpdate {
@@ -80,8 +82,62 @@ impl ChunkStats {
 }
 
 #[wasm_bindgen]
+pub struct MissionSnapshot {
+    name: String,
+    x: f32,
+    z: f32,
+    reward: i32,
+    par_time: f32,
+    elapsed: f32,
+    cash: i32,
+    completed: u32,
+    last_payout: i32,
+}
+
+#[wasm_bindgen]
+impl MissionSnapshot {
+    #[wasm_bindgen(getter)]
+    pub fn name(&self) -> String {
+        self.name.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn x(&self) -> f32 {
+        self.x
+    }
+    #[wasm_bindgen(getter)]
+    pub fn z(&self) -> f32 {
+        self.z
+    }
+    #[wasm_bindgen(getter)]
+    pub fn reward(&self) -> i32 {
+        self.reward
+    }
+    #[wasm_bindgen(getter)]
+    pub fn par_time(&self) -> f32 {
+        self.par_time
+    }
+    #[wasm_bindgen(getter)]
+    pub fn elapsed(&self) -> f32 {
+        self.elapsed
+    }
+    #[wasm_bindgen(getter)]
+    pub fn cash(&self) -> i32 {
+        self.cash
+    }
+    #[wasm_bindgen(getter)]
+    pub fn completed(&self) -> u32 {
+        self.completed
+    }
+    #[wasm_bindgen(getter)]
+    pub fn last_payout(&self) -> i32 {
+        self.last_payout
+    }
+}
+
+#[wasm_bindgen]
 pub struct WasmChunkManager {
     inner: ChunkManager,
+    sim: GameSimulation,
 }
 
 #[wasm_bindgen]
@@ -90,6 +146,7 @@ impl WasmChunkManager {
     pub fn new(seed: u32) -> Self {
         Self {
             inner: ChunkManager::new(seed as u64),
+            sim: GameSimulation::new(),
         }
     }
 
@@ -115,6 +172,9 @@ impl WasmChunkManager {
 
     pub fn update(&mut self, player_x: f32, player_z: f32) -> StreamUpdate {
         let delta = self.inner.update(player_x, player_z);
+        if delta.changed {
+            self.sim.sync_chunks(&self.inner, &delta.added, &delta.removed);
+        }
         let mut added_coords = Vec::with_capacity(delta.added.len() * 2);
         for (cx, cz) in delta.added {
             added_coords.push(cx);
@@ -131,6 +191,58 @@ impl WasmChunkManager {
             changed: delta.changed,
             added_coords,
             removed_coords,
+        }
+    }
+
+    /// Advance rapier3d character/vehicle physics, AI traffic, pedestrians & missions.
+    pub fn step_physics(
+        &mut self,
+        dt: f32,
+        input_x: f32,
+        input_y: f32,
+        cam_yaw: f32,
+        sprint_or_drift: bool,
+        jump: bool,
+    ) {
+        self.sim.step(dt, input_x, input_y, cam_yaw, sprint_or_drift, jump);
+    }
+
+    pub fn toggle_vehicle(&mut self) -> bool {
+        self.sim.toggle_vehicle()
+    }
+
+    pub fn teleport_player(&mut self, x: f32, z: f32) {
+        self.sim.teleport(x, z);
+    }
+
+    pub fn get_player_state(&self) -> Vec<f32> {
+        self.sim.player_state()
+    }
+
+    pub fn get_vehicles_state(&self) -> Vec<f32> {
+        self.sim.vehicles_state()
+    }
+
+    pub fn get_ai_cars_state(&self) -> Vec<f32> {
+        self.sim.ai_cars_state()
+    }
+
+    pub fn get_pedestrians_state(&self) -> Vec<f32> {
+        self.sim.pedestrians_state()
+    }
+
+    pub fn get_mission_state(&self) -> MissionSnapshot {
+        let m = self.sim.current_mission();
+        MissionSnapshot {
+            name: m.name.to_string(),
+            x: m.x,
+            z: m.z,
+            reward: m.reward,
+            par_time: m.par_time,
+            elapsed: self.sim.mission_timer,
+            cash: self.sim.cash,
+            completed: self.sim.missions_done,
+            last_payout: self.sim.last_payout,
         }
     }
 
@@ -184,10 +296,6 @@ impl WasmChunkManager {
             .unwrap_or_default()
     }
 
-    /// Return flat float array for instanced prop category `prop_id`:
-    /// 0=trees(6), 1=streetlights(5), 2=autos(5), 3=bikes(5), 4=carts(5),
-    /// 5=poles(5), 6=tanks(4), 7=barriers(5), 8=stalls(5), 9=bus_stops(4),
-    /// 10=rocks(5), 11=ac_units(5), 12=posters(5), 13=metro_lights(5).
     pub fn get_chunk_props(&self, cx: i32, cz: i32, prop_id: u32) -> Vec<f32> {
         let Some(c) = self.inner.get_chunk(cx, cz) else {
             return Vec::new();
