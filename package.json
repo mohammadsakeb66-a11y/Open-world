@@ -1,0 +1,31 @@
+{
+  "name": "open-world-wasm",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build:wasm": "node scripts/build-wasm.mjs --release",
+    "build:wasm:dev": "node scripts/build-wasm.mjs --dev",
+    "predev": "npm run build:wasm:dev",
+    "dev": "next dev",
+    "prebuild": "npm run build:wasm",
+    "build": "next build --webpack",
+    "start": "next start",
+    "lint": "eslint",
+    "test:rust": "cargo test --manifest-path crates/world-gen/Cargo.toml"
+  },
+  "dependencies": {
+    "next": "16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "three": "0.188.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@types/three": "0.188.0",
+    "eslint": "^9",
+    "eslint-config-next": "16.5.3",
+    "typescript": "^5"
+  }
+}
