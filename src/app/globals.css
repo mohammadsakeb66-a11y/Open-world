@@ -631,6 +631,41 @@ body {
   color: #f7f3ec;
 }
 
+/* Top-Center Stats Drawer Toggle */
+.stats-toggle-btn {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-primary);
+  font-family: var(--font-mono), monospace;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 5px 12px;
+  border-radius: 999px;
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.stats-toggle-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+.stats-toggle-btn.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
 /* Semi-transparent Mobile Touch Controls */
 .touch-layer {
   position: absolute;
@@ -640,21 +675,12 @@ body {
   display: none;
 }
 
-@media (pointer: coarse), (max-width: 900px) {
-  .touch-layer {
-    display: block;
-  }
-  .hud-controls {
-    display: none;
-  }
-}
-
 .touch-stick {
   position: absolute;
-  bottom: 184px;
-  left: 24px;
-  width: 112px;
-  height: 112px;
+  bottom: 18px;
+  left: 18px;
+  width: 104px;
+  height: 104px;
   border-radius: 50%;
   background: rgba(16, 21, 30, 0.36);
   border: 1.5px solid rgba(255, 238, 214, 0.28);
@@ -667,103 +693,210 @@ body {
 }
 
 .touch-knob {
-  width: 44px;
-  height: 44px;
+  width: 40px;
+  height: 40px;
   border-radius: 50%;
-  background: rgba(229, 155, 73, 0.72);
-  border: 2px solid rgba(255, 244, 224, 0.75);
+  background: rgba(229, 155, 73, 0.78);
+  border: 2px solid rgba(255, 244, 224, 0.78);
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
 }
 
 .touch-buttons {
   position: absolute;
-  bottom: 24px;
-  right: 20px;
+  bottom: 16px;
+  right: 16px;
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
+  flex-wrap: nowrap;
   align-items: flex-end;
-  gap: 10px;
+  gap: 8px;
   pointer-events: auto;
 }
 
 .touch-pedals {
   display: flex;
-  gap: 10px;
+  gap: 8px;
 }
 
 .touch-btn {
   appearance: none;
-  min-width: 62px;
-  height: 48px;
-  padding: 0 14px;
+  min-width: 58px;
+  height: 46px;
+  padding: 0 13px;
   border-radius: 12px;
-  background: rgba(16, 21, 30, 0.48);
-  border: 1.5px solid rgba(255, 238, 214, 0.3);
+  background: rgba(16, 21, 30, 0.54);
+  border: 1.5px solid rgba(255, 238, 214, 0.34);
   color: #f7f3ec;
   font-family: var(--font-sans), sans-serif;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 700;
   letter-spacing: 0.04em;
   backdrop-filter: blur(8px);
   touch-action: none;
+  white-space: nowrap;
 }
 
 .touch-btn:active {
-  background: rgba(229, 155, 73, 0.65);
+  background: rgba(229, 155, 73, 0.72);
 }
 
 .touch-btn-gas {
-  background: rgba(34, 118, 72, 0.56);
-  border-color: rgba(110, 231, 168, 0.45);
+  background: rgba(34, 118, 72, 0.62);
+  border-color: rgba(110, 231, 168, 0.52);
 }
 
 .touch-btn-brake {
-  background: rgba(160, 42, 34, 0.56);
-  border-color: rgba(255, 130, 120, 0.45);
+  background: rgba(160, 42, 34, 0.62);
+  border-color: rgba(255, 130, 120, 0.52);
 }
 
 .touch-btn-enter {
-  background: rgba(229, 155, 73, 0.68);
+  background: rgba(229, 155, 73, 0.80);
   color: #16110c;
-  border-color: rgba(255, 230, 180, 0.7);
+  border-color: rgba(255, 230, 180, 0.82);
 }
 
-@media (max-width: 720px) {
-  .minimap-shell {
-    width: 106px;
-    height: 106px;
-    bottom: 14px;
-    left: 14px;
+/* Mobile / Coarse-pointer zero-overlap GTA layout (landscape & portrait) */
+@media (pointer: coarse), (max-width: 900px) {
+  .touch-layer {
+    display: block;
   }
-  .touch-stick {
-    bottom: 132px;
-    left: 16px;
-    width: 96px;
-    height: 96px;
-  }
-  .gta-status {
-    top: 164px;
-    right: 12px;
-  }
-  .cash-badge {
-    font-size: 16px;
-    padding: 3px 9px;
-  }
-  .hud-panel {
-    width: 224px;
-    padding: 11px 12px;
+  .hud-controls,
+  .enter-prompt {
+    display: none;
   }
 
-  .hud-controls {
-    width: calc(100vw - 24px);
-    font-size: 11px;
-    gap: 6px 10px;
-    padding: 7px 10px;
-    white-space: normal;
+  /* Circular GTA Mini-Map moves cleanly to TOP-LEFT (zero overlap with joystick!) */
+  .minimap-shell {
+    top: 10px;
+    left: 10px;
+    bottom: auto;
+    width: 102px;
+    height: 102px;
+  }
+
+  /* Telemetry panel opens cleanly beside minimap when Stats button is tapped */
+  .hud-panel {
+    top: 46px;
+    left: 120px;
+    width: min(260px, calc(100vw - 140px));
+    padding: 10px 12px;
+    z-index: 25;
+  }
+
+  .stats-toggle-btn {
+    top: 8px;
+    left: 122px;
+    transform: none;
+    padding: 4px 10px;
+    font-size: 10.5px;
   }
 
   .hud-actions {
+    top: 8px;
+    right: 10px;
+    gap: 5px;
+    flex-direction: row;
+    flex-wrap: nowrap;
+  }
+
+  .time-toggle {
+    padding: 2px;
+    gap: 1px;
+  }
+
+  .time-btn {
+    font-size: 10px;
+    padding: 4px 6px;
+  }
+
+  .hud-btn {
+    font-size: 10px;
+    padding: 4px 8px;
+  }
+
+  .gta-status {
+    top: 40px;
+    right: 10px;
+    gap: 4px;
+  }
+
+  .cash-badge {
+    font-size: 14px;
+    padding: 2px 8px;
+  }
+
+  .wanted-stars {
+    padding: 2px 7px;
+    gap: 2px;
+  }
+
+  .wanted-star {
+    font-size: 13px;
+  }
+
+  .mission-card {
+    padding: 4px 8px;
+    max-width: 190px;
+  }
+
+  .mission-label {
+    font-size: 8.5px;
+  }
+
+  .mission-target {
+    font-size: 11px;
+  }
+
+  .mission-meta {
+    font-size: 9.5px;
+  }
+
+  .speedo-badge {
+    font-size: 10.5px;
+    padding: 2px 7px;
+  }
+
+  .touch-stick {
+    bottom: 14px;
+    left: 14px;
+    width: 100px;
+    height: 100px;
+  }
+
+  .touch-buttons {
+    bottom: 14px;
+    right: 10px;
+    gap: 6px;
+  }
+
+  .touch-btn {
+    min-width: 54px;
+    height: 44px;
+    padding: 0 10px;
+    font-size: 11px;
+  }
+}
+
+@media (max-width: 560px) {
+  .stats-toggle-btn {
+    top: 118px;
+    left: 10px;
+  }
+  .hud-panel {
+    top: 148px;
+    left: 10px;
+    width: calc(100vw - 20px);
+  }
+  .hud-actions {
     flex-direction: column;
-    align-items: stretch;
+    align-items: flex-end;
+  }
+  .gta-status {
+    top: 96px;
+  }
+  .touch-buttons {
+    flex-direction: column;
+    align-items: flex-end;
   }
 }

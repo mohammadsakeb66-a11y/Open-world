@@ -41,6 +41,19 @@ const nextConfig = {
           },
         ],
       },
+      {
+        source: "/models/:path*.glb",
+        headers: [
+          {
+            key: "Content-Type",
+            value: "model/gltf-binary",
+          },
+          {
+            key: "Cache-Control",
+            value: "public, max-age=604800, immutable",
+          },
+        ],
+      },
     ];
   },
 };
